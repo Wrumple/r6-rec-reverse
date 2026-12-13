@@ -3,7 +3,7 @@
 //
 // Usage:
 //
-//	recexport [-hz 10] [-with-identity] -o <output folder> <replay folder or .rec file>…
+//	recexport [-jobs N] [-hz 10] [-with-identity] -o <output folder> <replay folder or .rec file>…
 //
 // Output: <output folder>/match-01/round-01/{round.json,players.csv,positions.csv,events.csv}
 package main
@@ -17,9 +17,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/SorrowXXX/r6-rec-reverse/rec"
 )
@@ -33,9 +35,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fl.SetOutput(stderr)
 	out := fl.String("o", "", "output folder (must be empty or not exist yet)")
 	hz := fl.Float64("hz", 10, "maximum position rows per second and per player (0 = keep every update)")
+	jobs := fl.Int("jobs", runtime.NumCPU(), "parallel worker count")
 	withIdentity := fl.Bool("with-identity", false, "also write "+identityFile+": names, account ids, team names, date, match id (personal data, do not share)")
 	fl.Usage = func() {
-		fmt.Fprintln(stderr, "usage: recexport [-hz 10] [-with-identity] -o <output folder> <replay folder or .rec file>…")
+		fmt.Fprintln(stderr, "usage: recexport [-jobs N] [-hz 10] [-with-identity] -o <output folder> <replay folder or .rec file>…")
 		fl.PrintDefaults()
 	}
 	// The flag package stops at the first path; go on so that options can also
@@ -54,7 +57,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		in = append(in, fl.Arg(0))
 		args = fl.Args()[1:]
 	}
-	if len(in) == 0 || *out == "" || !(*hz >= 0 && *hz <= 1e6) {
+	if len(in) == 0 || *out == "" || !(*hz >= 0 && *hz <= 1e6) || *jobs < 1 {
 		fl.Usage()
 		return 2
 	}
@@ -75,37 +78,190 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	var tot totals
 	skipped := 0
-	for i, m := range matches {
-		dir := filepath.Join(*out, fmt.Sprintf("match-%02d", i+1))
-		lb := newLabeler() // labels start again at P1 in every match
-		for _, rf := range m {
-			name := filepath.Base(rf.path)
-			r, err := readRound(rf.path, lb, *hz, *withIdentity)
-			if err != nil {
-				skipped++
-				fmt.Fprintf(stderr, "SKIPPED %s: %v\n", name, err)
+	waveLimit := *jobs * 2
+	if waveLimit < 4 {
+		waveLimit = 4
+	}
+
+	type workItem struct {
+		matchIdx int
+		roundIdx int
+		rf       roundFile
+		opened   *openedRound
+		openErr  error
+		labels   *labeler
+		roundNum int
+		outDir   string
+		skipDup  bool
+		built    *round
+		buildErr error
+		writeErr error
+	}
+
+	runParallel := func(n int, fn func(idx int)) {
+		if *jobs <= 1 || n <= 1 {
+			for i := 0; i < n; i++ {
+				fn(i)
+			}
+			return
+		}
+		workers := *jobs
+		if workers > n {
+			workers = n
+		}
+		ch := make(chan int, n)
+		for i := 0; i < n; i++ {
+			ch <- i
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range ch {
+					fn(idx)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	// Process matches in bounded waves so peak memory stays proportional to jobs
+	// while parallelizing both multi-round matches and many single-round matches.
+	for mStart := 0; mStart < len(matches); {
+		var items []*workItem
+		mEnd := mStart
+		for mEnd < len(matches) {
+			if mEnd > mStart && len(items)+len(matches[mEnd]) > waveLimit {
+				break
+			}
+			for ri, rf := range matches[mEnd] {
+				items = append(items, &workItem{matchIdx: mEnd, roundIdx: ri, rf: rf})
+			}
+			mEnd++
+		}
+
+		// Stage 1: open and frame every replay in the wave concurrently.
+		runParallel(len(items), func(idx int) {
+			it := items[idx]
+			it.opened, it.openErr = openRound(it.rf.path)
+		})
+
+		// Stage 2: assign deterministic per-match labels and target directories
+		// sequentially in exact match and round order.
+		var toExport []*workItem
+		curMatch := -1
+		var lb *labeler
+		var usedRounds map[int]bool
+		var matchDir string
+		for _, it := range items {
+			if it.matchIdx != curMatch {
+				curMatch = it.matchIdx
+				lb = newLabeler() // labels start again at P1 in every match
+				usedRounds = map[int]bool{}
+				matchDir = filepath.Join(*out, fmt.Sprintf("match-%02d", it.matchIdx+1))
+			}
+			if it.openErr != nil {
 				continue
 			}
-			// The file name counts the recorded files: it is not the round number
-			// when the recording starts in the middle of a match.
-			n := rf.round
-			if r.info.Round > 0 {
-				n = r.info.Round
+			it.labels = lb.snapshot(it.opened.keys)
+			n := it.rf.round
+			if it.opened.roundNum > 0 {
+				n = it.opened.roundNum
 			}
-			if err := writeRound(filepath.Join(dir, fmt.Sprintf("round-%02d", n)), r); errors.Is(err, errRoundExists) {
-				skipped++
-				fmt.Fprintf(stderr, "SKIPPED %s: %v\n", name, err)
+			it.roundNum = n
+			if usedRounds[n] {
+				it.skipDup = true
 				continue
-			} else if err != nil {
-				fmt.Fprintf(stderr, "recexport: cannot write the result of %s: %v\n", name, err)
+			}
+			usedRounds[n] = true
+			it.outDir = filepath.Join(matchDir, fmt.Sprintf("round-%02d", n))
+			toExport = append(toExport, it)
+		}
+
+		// Ensure parent match directories exist once before concurrent round writes.
+		seenDir := map[string]bool{}
+		for _, it := range toExport {
+			parent := filepath.Dir(it.outDir)
+			if !seenDir[parent] {
+				seenDir[parent] = true
+				if err := os.MkdirAll(parent, 0o755); err != nil {
+					fmt.Fprintf(stderr, "recexport: cannot create %s: %v\n", parent, err)
+					return 1
+				}
+			}
+		}
+
+		// Stage 3: build and write rounds in parallel.
+		runParallel(len(toExport), func(idx int) {
+			it := toExport[idx]
+			it.built, it.buildErr = buildOpenedRound(it.opened, it.labels, *hz, *withIdentity)
+			it.opened = nil // release raw decompressed buffer promptly
+			if it.buildErr != nil {
+				return
+			}
+			it.writeErr = writeRound(it.outDir, it.built)
+		})
+
+		// Stage 4: report skips, warnings, totals and write match.json in exact deterministic order.
+		digestsByMatch := map[int][]roundDigest{}
+		for _, it := range items {
+			name := filepath.Base(it.rf.path)
+			if it.openErr != nil {
+				skipped++
+				fmt.Fprintf(stderr, "SKIPPED %s: %v\n", name, it.openErr)
+				continue
+			}
+			if it.skipDup {
+				skipped++
+				fmt.Fprintf(stderr, "SKIPPED %s: %v\n", name, errRoundExists)
+				continue
+			}
+			if it.buildErr != nil {
+				skipped++
+				fmt.Fprintf(stderr, "SKIPPED %s: %v\n", name, it.buildErr)
+				continue
+			}
+			if errors.Is(it.writeErr, errRoundExists) {
+				skipped++
+				fmt.Fprintf(stderr, "SKIPPED %s: %v\n", name, it.writeErr)
+				continue
+			}
+			if it.writeErr != nil {
+				fmt.Fprintf(stderr, "recexport: cannot write the result of %s: %v\n", name, it.writeErr)
 				return 1
 			}
-			for _, w := range r.info.Warnings {
+			for _, w := range it.built.info.Warnings {
 				fmt.Fprintf(stderr, "warning %s: %s\n", name, w)
 			}
-			tot.add(r)
+			tot.add(it.built)
+			digestsByMatch[it.matchIdx] = append(digestsByMatch[it.matchIdx], roundDigest{
+				roundNum:      it.roundNum,
+				dirName:       filepath.Base(it.outDir),
+				info:          it.built.info,
+				players:       it.built.players,
+				events:        it.built.events,
+				hudAssists:    it.built.hudAssists,
+				hasHUDAssists: it.built.hasHUDAssists,
+			})
+			it.built = nil
 		}
+		for mi := mStart; mi < mEnd; mi++ {
+			digests := digestsByMatch[mi]
+			if len(digests) == 0 {
+				continue
+			}
+			dir := filepath.Join(*out, fmt.Sprintf("match-%02d", mi+1))
+			if err := writeMatchSummary(dir, buildMatchSummary(digests)); err != nil {
+				fmt.Fprintf(stderr, "recexport: cannot write match.json in %s: %v\n", dir, err)
+				return 1
+			}
+		}
+
+		mStart = mEnd
 	}
+
 	fmt.Fprintf(stdout, "%d matches, %d rounds exported, %d files skipped\n", len(matches), tot.rounds, skipped)
 	fmt.Fprintf(stdout, "%d positions read, %d position rows written\n", tot.positions, tot.rows)
 	var types []string

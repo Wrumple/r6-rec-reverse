@@ -335,12 +335,13 @@ func (b *builder) sounds() {
 	// The position comes from list 1 (H-336). The X/Y of list 0 are not usable:
 	// in Y11S3 these bytes hold leftover memory of the recording computer.
 	where := map[uint64][]string{}
+	codeVer, _ := strconv.Atoi(b.r.Header.Get("code"))
 	unreadable := 0
 	for _, en := range sc.Entries {
 		if en.Len == 0 {
 			continue
 		}
-		fr, err := format.DecodeSoundChannel(b.r.Data[en.Off : en.Off+en.Len])
+		fr, err := format.DecodeSoundChannelVersioned(b.r.Data[en.Off:en.Off+en.Len], codeVer)
 		if err != nil {
 			unreadable++
 			continue

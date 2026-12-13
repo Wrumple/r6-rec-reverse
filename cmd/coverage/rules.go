@@ -37,7 +37,7 @@ var knownHashes = map[uint32]knownHash{
 	0xCA9998AF: {"LocationName (spawn point)", Confirmed},
 	0xC9EF071F: {"TimerInSeconds (countdown, s)", Confirmed},
 	0x8BE53459: {"BackgroundColor (match feedback, H-120)", Confirmed},
-	0xD958C8A9: {"defuser timer", Confirmed},
+	0xD958C8A9: {"~InteractionTimeLeftText (defuser timer)", Confirmed},
 	0x804FDAEC: {"MatchScore (scoreboard score)", Confirmed},
 	0x9DB1D21C: {"MatchKills (scoreboard kills)", Confirmed},
 	0x9E7F734D: {"MatchAssists (scoreboard assists)", Confirmed},
@@ -50,16 +50,16 @@ var knownHashes = map[uint32]knownHash{
 	0xBA3C13D9: {"KillerName", Confirmed},
 	0x700F19AC: {"VictimName", Confirmed},
 	0x4EA45BC3: {"IsHeadshot", Confirmed},
-	0xD13DA88D: {"kill: killer team + 1", Confirmed}, // validated 220/220 (D-3)
-	0x3187B853: {"kill: victim team + 1", Confirmed},
+	0xD13DA88D: {"KillerCasterColor (kill: killer team + 1)", Confirmed}, // validated 220/220 (D-3)
+	0x3187B853: {"VictimCasterColor (kill: victim team + 1)", Confirmed},
 	0x65DD6CF8: {"WeaponIcon (kill canonical weapon hash, H-120)", Confirmed},
 	0x56B4E07A: {"kill: DBNO knocker team", Confirmed},
 	0xD241FB6C: {"kill: DBNO finisher team", Confirmed},
 	0x8F0292B5: {"kill: reserved (always 0)", Confirmed},
 	0x37BF3E90: {"TickerLogType (kill-type marker, H-120)", Confirmed},
-	0x0B64ADA5: {"kill: reserved (always 0)", Confirmed},
+	0x0B64ADA5: {"BackgroundCasterColor (kill: reserved, always 0)", Confirmed},
 	0x6C463718: {"TimerInMilliseconds (countdown, ms; not elapsed time, H-113)", Probable},
-	0x2219EC10: {"kill: sub-stream flag", Confirmed},
+	0x2219EC10: {"StartSlideUp (kill: sub-stream flag)", Confirmed},
 	0x5BC4BC84: {"TickerItemState (H-113)", Probable},
 	0xEDB81094: {"kill: extra enum A", Probable},
 	0x694D0B82: {"kill: extra enum B", Probable},
@@ -97,7 +97,7 @@ var knownHashes = map[uint32]knownHash{
 	0xD48DDCA4: {"CanFire", Probable},
 	0xA436B096: {"animation lerp", Probable},
 	0x88BE9E0E: {"session item id", Probable},
-	0xAFB7ACBC: {"sub-stream presence marker", Probable},
+	0xAFB7ACBC: {"IsSelectedEvent (sub-stream presence marker)", Probable},
 	0xD55F88F8: {"IsReloading", Probable},
 	0x78B46D4F: {"IsAiming", Probable},
 	0x4E254E7C: {"FrontTexture (H-120)", Probable},
@@ -902,7 +902,7 @@ var playerBlockFields = []struct {
 }
 
 // playerBlockFieldsY11S4: verified aligned words of the 722-byte Y11S4 player
-// block 0x1DA01F18 (H-237, H-238, H-501). Pass B promoted fields with >= 99 %
+// block 0x1DA01F18 (H-237, H-238, H-447, H-501). Pass B promoted fields with >= 99 %
 // or r >= 0.99 independent validation to levelDecoded; stained 1-byte slots are
 // omitted so uninitialized padding bytes remain strictly levelFramed.
 // Sub-block 1 = [u32 0x02BA][698 B], sub-block 2 = [u32 0x10][16 B all-zero].

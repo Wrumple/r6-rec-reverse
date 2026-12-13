@@ -879,6 +879,7 @@ func readStreamTables(r *binReader, c *Container) ([]byte, error) {
 		return nil, ErrHeader
 	}
 	c.Blocks = make([]Block, nSegs)
+	blkIdxByID := make(map[uint32]int, nSegs)
 	for i := uint64(0); i < nSegs; i++ {
 		bk, err := r.u32()
 		if err != nil {
@@ -889,6 +890,7 @@ func readStreamTables(r *binReader, c *Container) ([]byte, error) {
 			return nil, err
 		}
 		c.Blocks[i] = Block{BlockKey: bk, BackingID: st}
+		blkIdxByID[st] = int(i)
 	}
 	nSegBlobs, err := r.u32()
 	if err != nil || nSegBlobs > MaxRows {
@@ -900,7 +902,7 @@ func readStreamTables(r *binReader, c *Container) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		_, err = r.u32()
+		blockID, err := r.u32()
 		if err != nil {
 			return nil, err
 		}
@@ -909,14 +911,18 @@ func readStreamTables(r *binReader, c *Container) ([]byte, error) {
 			return nil, err
 		}
 		streamBuf = append(streamBuf, sblob...)
-		if int(i) < len(c.Blocks) {
+		idx, ok := blkIdxByID[blockID]
+		if !ok && int(i) < len(c.Blocks) && len(c.Blocks[i].Streams) == 0 {
+			idx, ok = int(i), true
+		}
+		if ok {
 			first, last, streams, err := parseBlockPayload(sblob, 4, &totalRecords)
 			if err != nil {
 				return nil, err
 			}
-			c.Blocks[i].FirstFrame = first
-			c.Blocks[i].LastFrame = last
-			c.Blocks[i].Streams = streams
+			c.Blocks[idx].FirstFrame = first
+			c.Blocks[idx].LastFrame = last
+			c.Blocks[idx].Streams = streams
 		}
 	}
 	return streamBuf, nil

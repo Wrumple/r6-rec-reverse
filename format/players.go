@@ -11,6 +11,9 @@ const (
 	PropHealth          uint32 = 0xC9762625 // PlayerLifeViewModel: u32
 	PropMaxHealth       uint32 = 0x72A64911 // PlayerLifeViewModel: u32
 	PropPlayerLifeState uint32 = 0xA5F688E7 // PlayerLifeViewModel: u32 enum (H-321)
+	PropMatchScore      uint32 = 0x804FDAEC // PlayerStatsViewModel: u32
+	PropMatchKills      uint32 = 0x9DB1D21C // PlayerStatsViewModel: u32
+	PropMatchAssists    uint32 = 0x9E7F734D // PlayerStatsViewModel: u32
 	PropMatchDeaths     uint32 = 0x725D9CCD // PlayerStatsViewModel: u32
 	PropTimerInSeconds  uint32 = 0xC9EF071F // MatchTimerViewModel: countdown, whole seconds
 	PropKillerName      uint32 = 0xBA3C13D9 // HudTickerItemViewModel (killfeed message)

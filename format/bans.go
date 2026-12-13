@@ -1,5 +1,7 @@
 package format
 
+import "sort"
+
 // HUDChannel hashes for OperatorBanningViewModel (H-342, validated across 9
 // Y11S4 Ranked/Unranked rounds with progressive bans and side swaps).
 const (
@@ -35,18 +37,21 @@ type OperatorBan struct {
 }
 
 // OperatorBans extracts the active operator bans from HUDChannel operations.
-// When a round updates Team0Bans/Team1Bans in-round (e.g. after a side swap),
-// only the latest snapshot (highest tick) is returned so prelude state from
-// the previous half is not duplicated.
+// Slots are deduplicated per (teamSlot, idx), keeping each slot's latest tick
+// so progressive / multi-tick bans are preserved while superseded slots (e.g.
+// after a side swap) are replaced.
 func OperatorBans(ops []Op) []OperatorBan {
+	type slotKey struct {
+		teamSlot int
+		idx      uint32
+	}
 	type slotMeta struct {
 		obj      uint64
 		tick     int
 		teamSlot int
 		idx      uint32
 	}
-	var slots []slotMeta
-	seen := map[uint64]bool{}
+	latest := map[slotKey]slotMeta{}
 
 	slotOp := map[uint64]uint64{}
 	slotHeroTeam := map[uint64]uint32{}
@@ -58,7 +63,6 @@ func OperatorBans(ops []Op) []OperatorBan {
 	opInfo := map[uint64]uint64{}
 	badge := map[uint64]uint64{}
 
-	maxTick := -2
 	for i := range ops {
 		op := &ops[i]
 		switch op.Hash {
@@ -68,12 +72,9 @@ func OperatorBans(ops []Op) []OperatorBan {
 				if op.Hash == PropTeam1Bans {
 					ts = 1
 				}
-				if !seen[op.Ref2] {
-					seen[op.Ref2] = true
-					slots = append(slots, slotMeta{obj: op.Ref2, tick: op.Tick, teamSlot: ts, idx: op.Idx})
-					if op.Tick > maxTick {
-						maxTick = op.Tick
-					}
+				k := slotKey{teamSlot: ts, idx: op.Idx}
+				if prev, ok := latest[k]; !ok || op.Tick >= prev.tick {
+					latest[k] = slotMeta{obj: op.Ref2, tick: op.Tick, teamSlot: ts, idx: op.Idx}
 				}
 			}
 		case PropBanOperator:
@@ -115,11 +116,20 @@ func OperatorBans(ops []Op) []OperatorBan {
 		}
 	}
 
-	var out []OperatorBan
-	for _, s := range slots {
-		if s.tick != maxTick {
-			continue
+	keys := make([]slotKey, 0, len(latest))
+	for k := range latest {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].teamSlot != keys[j].teamSlot {
+			return keys[i].teamSlot < keys[j].teamSlot
 		}
+		return keys[i].idx < keys[j].idx
+	})
+
+	var out []OperatorBan
+	for _, k := range keys {
+		s := latest[k]
 		st := slotState[s.obj]
 		od := slotOp[s.obj]
 		if st == 0 || od == 0 {

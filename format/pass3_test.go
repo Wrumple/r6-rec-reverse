@@ -35,8 +35,8 @@ func TestHUDPropertyCatalogCRC32AndSorted(t *testing.T) {
 			alias++
 		}
 	}
-	if literal != 350 || alias != 16 {
-		t.Fatalf("got literal=%d alias=%d, want 350/16", literal, alias)
+	if literal != 433 || alias != 16 {
+		t.Fatalf("got literal=%d alias=%d, want 433/16", literal, alias)
 	}
 }
 
@@ -85,12 +85,13 @@ func TestTimelineY11S1AndY11S3(t *testing.T) {
 		t.Fatalf("DecodeTimelineY11S1 = (%+v, %v)", k1, err)
 	}
 
-	// Y11S3+ tagged union round-trip.
+	// Y11S3+ tagged union round-trip (including 41-byte TimelineSuicide kind 3).
 	seatA := format.TimelineSeat{PlayerID: 101, ImageID: 201, Side: 3}
 	seatB := format.TimelineSeat{PlayerID: 102, ImageID: 202, Side: 4}
 	evs := []format.TimelineEventY11S3{
 		{Kind: 9, Tick: 600, PhaseRaw: 3},
 		{Kind: 1, Tick: 1200, WeaponID: 1366019316, SourceID: 1, Actor: seatA, Target: seatB, Headshot: true},
+		{Kind: 3, Tick: 1250, WeaponID: 133651070436, SourceID: 0xF0000010, Target: seatA},
 		{Kind: 5, Tick: 1300, SourceID: 2, Actor: seatA, Target: seatB},
 		{Kind: 7, Tick: 1400, SourceID: 3, Actor: seatB, Target: seatB},
 		{Kind: 10, Tick: 1800, Actor: seatA, ActionKind: 0},
@@ -99,8 +100,13 @@ func TestTimelineY11S1AndY11S3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeTimelineY11S3: %v", err)
 	}
+	// Verify exact wire size: 4 + 9 + 62 + 41 + 53 + 53 + 26 = 248 bytes.
+	if len(raw) != 4+9+62+41+53+53+26 {
+		t.Fatalf("encoded Y11S3 timeline len = %d, want 248", len(raw))
+	}
 	got, err := format.DecodeTimelineY11S3(raw)
-	if err != nil || len(got) != len(evs) || got[1].WeaponID != 1366019316 || !got[1].Headshot {
+	if err != nil || len(got) != len(evs) || got[1].WeaponID != 1366019316 || !got[1].Headshot ||
+		got[2].Kind != 3 || got[2].WeaponID != 133651070436 || got[2].Target != seatA {
 		t.Fatalf("DecodeTimelineY11S3 = (%+v, %v)", got, err)
 	}
 }
@@ -603,9 +609,9 @@ func TestTimelineY11S2SoundLegacyAndHUDStateHelpers(t *testing.T) {
 		t.Fatalf("DecodeTimelineY11S2 = (%+v, %v)", tl2, err)
 	}
 
-	// SoundChannel pre-Y8S2 (37 B prefix, 1 slot).
+	// SoundChannel pre-Y8S2 (37 B prefix, 1 slot) + bit-7 Stop + trailing-byte check.
 	var sb bytes.Buffer
-	binary.LittleEndian.PutUint16(tmp[:2], 0x0001)
+	binary.LittleEndian.PutUint16(tmp[:2], 0x0081) // bit 0 (events) | bit 7 (stops)
 	sb.Write(tmp[:2])
 	binary.LittleEndian.PutUint16(tmp[:2], 1)
 	sb.Write(tmp[:2])
@@ -618,9 +624,25 @@ func TestTimelineY11S2SoundLegacyAndHUDStateHelpers(t *testing.T) {
 	binary.LittleEndian.PutUint32(ext[0:4], 0xAABBCCDD)
 	binary.LittleEndian.PutUint32(ext[8:12], math.Float32bits(100.0))
 	sb.Write(ext[:])
+	// Bit 7 stop record (12 B).
+	binary.LittleEndian.PutUint16(tmp[:2], 1)
+	sb.Write(tmp[:2])
+	binary.LittleEndian.PutUint64(tmp[:8], 0xF0001234)
+	sb.Write(tmp[:8])
+	binary.LittleEndian.PutUint16(tmp[:2], 7)
+	sb.Write(tmp[:2])
+	binary.LittleEndian.PutUint16(tmp[:2], 9)
+	sb.Write(tmp[:2])
+
 	sf, err := format.DecodeSoundChannelVersioned(sb.Bytes(), format.CodeY8S2-1)
-	if err != nil || len(sf.Events) != 1 || sf.Events[0].WwiseEvent3P != 0xAABBCCDD || math.Abs(float64(sf.Events[0].MaxDistance-10.0)) > 1e-3 {
+	if err != nil || len(sf.Events) != 1 || sf.Events[0].WwiseEvent3P != 0xAABBCCDD ||
+		math.Abs(float64(sf.Events[0].MaxDistance-10.0)) > 1e-3 ||
+		len(sf.Stops) != 1 || sf.Stops[0].SoundObj != 0xF0001234 || sf.Stops[0].KeyA != 7 || sf.Stops[0].Seq != 9 {
 		t.Fatalf("DecodeSoundChannelVersioned = (%+v, %v)", sf, err)
+	}
+	// Trailing byte must be rejected.
+	if _, err := format.DecodeSoundChannelVersioned(append(sb.Bytes(), 0xFF), format.CodeY8S2-1); err == nil {
+		t.Fatalf("DecodeSoundChannelVersioned accepted trailing garbage byte")
 	}
 
 	// HUD state-machine helpers: TickerMessages, ReloadEvents, DefuserTimeline.

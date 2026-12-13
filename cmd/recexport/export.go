@@ -63,6 +63,8 @@ type roundInfo struct {
 	MatchResult      *uint64           `json:"match_result"` // raw value, meaning unknown
 	Phases           []phase           `json:"phases"`
 	Bans             []ban             `json:"bans"`
+	DurationSeconds  float64           `json:"duration_seconds"`
+	Summary          *roundSummary     `json:"summary,omitempty"`
 	Confidence       map[string]string `json:"confidence"`
 	Warnings         []string          `json:"warnings"`
 }
@@ -109,18 +111,20 @@ type event struct {
 }
 
 type round struct {
-	info         roundInfo
-	players      []playerRow
-	positions    []posRow
-	events       []event
-	healths      []healthRow
-	timers       []timerRow
-	spectates    []spectateRow
-	objectRows   []objectRow
-	soundRows    []soundRow
-	worldRows    map[string][][]string // see world.go
-	personal     *identity             // nil without -with-identity
-	rawPositions int                   // position updates read, before the -hz sampling
+	info          roundInfo
+	players       []playerRow
+	positions     []posRow
+	events        []event
+	healths       []healthRow
+	timers        []timerRow
+	spectates     []spectateRow
+	objectRows    []objectRow
+	soundRows     []soundRow
+	worldRows     map[string][][]string // see world.go
+	personal      *identity             // nil without -with-identity
+	rawPositions  int                   // position updates read, before the -hz sampling
+	hudAssists    map[string]int        // per-player MatchAssists delta from HUD scoreboard
+	hasHUDAssists bool
 }
 
 // labeler gives P1, P2… to the players of one match, in order of appearance.
@@ -137,9 +141,29 @@ func (l *labeler) get(key string) string {
 	return s
 }
 
-// readRound opens one replay. A file that breaks a parser is an error like any
-// other: the remaining files are still exported.
-func readRound(path string, lb *labeler, hz float64, withIdentity bool) (out *round, err error) {
+func (l *labeler) snapshot(keys []string) *labeler {
+	snap := make(map[string]string, len(keys))
+	for _, k := range keys {
+		snap[k] = l.get(k)
+	}
+	return &labeler{byKey: snap}
+}
+
+// openedRound holds the decoded container, framed stream, HUD ops and
+// controller elements from stage 1 so stage 2 can assign deterministic match
+// labels sequentially before stage 3 exports rounds in parallel.
+type openedRound struct {
+	r        *rec.Replay
+	f        *format.File
+	ops      []format.Op
+	ctrl     []format.ControllerElem
+	keys     []string
+	roundNum int // 1-based header round number, 0 if unknown
+}
+
+// openRound decodes one replay through its participant list without touching
+// any shared match state, safe to call concurrently across rounds.
+func openRound(path string) (out *openedRound, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			out, err = nil, fmt.Errorf("unreadable data (%v)", p)
@@ -149,7 +173,81 @@ func readRound(path string, lb *labeler, hz float64, withIdentity bool) (out *ro
 	if err != nil {
 		return nil, err
 	}
-	return buildRound(r, lb, hz, withIdentity)
+	return openReplay(r)
+}
+
+func openReplay(r *rec.Replay) (*openedRound, error) {
+	if r.Container == nil || len(r.Container.FrameTimes) == 0 {
+		return nil, errors.New("this file has no readable time table (season too old, or damaged file)")
+	}
+	f, ok := format.Frame(r.Data)
+	if !ok {
+		return nil, errors.New("the content of this file does not have the known structure (unknown season, or damaged file)")
+	}
+	ops := format.HUDOps(r.Data, f)
+	ctrl := format.ControllerElems(r.Data, f)
+
+	seenAcc := map[uint64]bool{}
+	var keys []string
+	nHeader := 0
+	for _, p := range r.Header.Pairs {
+		if p.Key != "playerid" {
+			continue
+		}
+		acc, _ := strconv.ParseUint(p.Value, 10, 64)
+		key := "account " + strconv.FormatUint(acc, 10)
+		if acc == 0 || seenAcc[acc] {
+			key = fmt.Sprintf("slot %d", nHeader)
+		} else {
+			seenAcc[acc] = true
+		}
+		keys = append(keys, key)
+		nHeader++
+	}
+	hudAccount := map[uint64]uint64{}
+	inHUD := map[uint64]bool{}
+	for i := range ops {
+		op := &ops[i]
+		if op.IsSet() && op.Hash == format.PropAccountID && hudAccount[op.Obj] == 0 {
+			if v, ok := op.U64(); ok && v != 0 {
+				hudAccount[op.Obj] = v
+				inHUD[v] = true
+			}
+		}
+	}
+	pawns := format.PawnsByAccount(ctrl)
+	for _, el := range ctrl {
+		if _, ok := pawns[el.AccountID]; !ok || el.AccountID == 0 || seenAcc[el.AccountID] || !inHUD[el.AccountID] {
+			continue
+		}
+		seenAcc[el.AccountID] = true
+		keys = append(keys, "account "+strconv.FormatUint(el.AccountID, 10))
+	}
+
+	roundNum := 0
+	if n, err := strconv.Atoi(r.Header.Get("roundnumber")); err == nil && n >= 0 {
+		roundNum = n + 1
+	}
+	return &openedRound{r: r, f: f, ops: ops, ctrl: ctrl, keys: keys, roundNum: roundNum}, nil
+}
+
+// readRound opens one replay. A file that breaks a parser is an error like any
+// other: the remaining files are still exported.
+func readRound(path string, lb *labeler, hz float64, withIdentity bool) (out *round, err error) {
+	op, err := openRound(path)
+	if err != nil {
+		return nil, err
+	}
+	return buildOpenedRound(op, lb, hz, withIdentity)
+}
+
+func buildOpenedRound(op *openedRound, lb *labeler, hz float64, withIdentity bool) (out *round, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			out, err = nil, fmt.Errorf("unreadable data (%v)", p)
+		}
+	}()
+	return buildRoundFromOpened(op, lb, hz, withIdentity)
 }
 
 // player is one participant. Account, pawn and names stay in memory only.
@@ -187,19 +285,21 @@ type builder struct {
 var seasonRe = regexp.MustCompile(`^Y\d{1,2}S\d`)
 
 func buildRound(r *rec.Replay, lb *labeler, hz float64, withIdentity bool) (*round, error) {
-	if r.Container == nil || len(r.Container.FrameTimes) == 0 {
-		return nil, errors.New("this file has no readable time table (season too old, or damaged file)")
+	op, err := openReplay(r)
+	if err != nil {
+		return nil, err
 	}
-	f, ok := format.Frame(r.Data)
-	if !ok {
-		return nil, errors.New("the content of this file does not have the known structure (unknown season, or damaged file)")
-	}
+	return buildRoundFromOpened(op, lb, hz, withIdentity)
+}
+
+func buildRoundFromOpened(op *openedRound, lb *labeler, hz float64, withIdentity bool) (*round, error) {
 	b := &builder{
 		round:     &round{},
-		r:         r,
-		f:         f,
-		ops:       format.HUDOps(r.Data, f),
-		season:    seasonRe.FindString(r.Header.GameVersion()),
+		r:         op.r,
+		f:         op.f,
+		ops:       op.ops,
+		ctrl:      op.ctrl,
+		season:    seasonRe.FindString(op.r.Header.GameVersion()),
 		byAccount: map[uint64]*player{},
 		names:     map[string]map[uint64]bool{},
 	}
@@ -217,6 +317,7 @@ func buildRound(r *rec.Replay, lb *labeler, hz float64, withIdentity bool) (*rou
 	}
 	b.header()
 	b.settings()
+	b.info.DurationSeconds = roundTo(b.r.Container.DurationSeconds(), 1000)
 	b.participants(lb)
 	b.objects()
 	b.timeline()
@@ -226,6 +327,7 @@ func buildRound(r *rec.Replay, lb *labeler, hz float64, withIdentity bool) (*rou
 	b.timer()
 	b.lives()
 	b.kills()
+	b.scoreboardAssists()
 	b.spectating()
 	b.sounds()
 	b.world(hz)
@@ -241,6 +343,7 @@ func buildRound(r *rec.Replay, lb *labeler, hz float64, withIdentity bool) (*rou
 	for _, p := range b.players {
 		b.round.players = append(b.round.players, p.playerRow)
 	}
+	b.info.Summary = summarizeRound(b.round)
 	if withIdentity {
 		b.round.personal = b.identity()
 	}
@@ -398,8 +501,11 @@ func (b *builder) participants(lb *labeler) {
 		}
 	}
 
-	ctrl := format.ControllerElems(b.r.Data, b.f)
-	b.ctrl = ctrl
+	ctrl := b.ctrl
+	if ctrl == nil {
+		ctrl = format.ControllerElems(b.r.Data, b.f)
+		b.ctrl = ctrl
+	}
 	pawns := format.PawnsByAccount(ctrl)
 	extra := 0
 	for _, el := range ctrl {
@@ -761,7 +867,13 @@ func (b *builder) timeline() {
 		case b.season == "Y11S2":
 			var fr format.TimelineY11S2Frame
 			fr, err = format.DecodeTimelineY11S2(p)
-			evs = fr.Kills
+			if err == nil {
+				evs = make([]format.TimelineEventY11S3, 0, len(fr.Kills)+len(fr.Downs)+len(fr.Revives)+len(fr.Defusers))
+				evs = append(evs, fr.Kills...)
+				evs = append(evs, fr.Downs...)
+				evs = append(evs, fr.Revives...)
+				evs = append(evs, fr.Defusers...)
+			}
 		default:
 			evs, err = format.DecodeTimelineY11S3(p)
 		}
@@ -776,6 +888,12 @@ func (b *builder) timeline() {
 			switch e.Kind {
 			case 1, 2:
 				b.killList = append(b.killList, kill{int(e.Tick), e.Actor.PlayerID, e.Target.PlayerID, e.WeaponID, e.Headshot})
+			case 3:
+				killer := e.Actor.PlayerID
+				if killer == 0 {
+					killer = e.Target.PlayerID
+				}
+				b.killList = append(b.killList, kill{int(e.Tick), killer, e.Target.PlayerID, e.WeaponID, false})
 			case 5:
 				b.downs = append(b.downs, e)
 			case 7:
@@ -858,6 +976,59 @@ func (b *builder) kills() {
 	}
 	if noWeapon > 0 {
 		b.warn("%d kills with a weapon that is not in the weapon table", noWeapon)
+	}
+}
+
+// scoreboardAssists extracts per-round MatchAssists deltas from PlayerStatsViewModel
+// (PropPlayerStatsVM -> PropMatchAssists) for match.json K/D/A rollups.
+func (b *builder) scoreboardAssists() {
+	account := map[uint64]uint64{}
+	statsObj := map[uint64]uint64{}
+	for i := range b.ops {
+		op := &b.ops[i]
+		switch {
+		case op.IsSet() && op.Hash == format.PropAccountID && account[op.Obj] == 0:
+			account[op.Obj], _ = op.U64()
+		case op.IsRef() && op.Hash == format.PropPlayerStatsVM && op.Ref2 != 0:
+			statsObj[op.Obj] = op.Ref2
+		}
+	}
+	actionStart := format.NewClock(b.ops).ActionStart
+	baseVal := map[uint64]int{}
+	lastVal := map[uint64]int{}
+	sawAction := map[uint64]bool{}
+	for i := range b.ops {
+		op := &b.ops[i]
+		if !op.IsSet() || op.Hash != format.PropMatchAssists {
+			continue
+		}
+		v, ok := op.U32()
+		if !ok {
+			continue
+		}
+		if op.Tick <= actionStart {
+			baseVal[op.Obj] = int(v)
+			lastVal[op.Obj] = int(v)
+		} else {
+			lastVal[op.Obj] = int(v)
+			sawAction[op.Obj] = true
+		}
+	}
+	for vm, so := range statsObj {
+		if !sawAction[so] {
+			continue
+		}
+		l := b.labelOf(account[vm])
+		if l == "" {
+			continue
+		}
+		b.hasHUDAssists = true
+		if delta := lastVal[so] - baseVal[so]; delta > 0 {
+			if b.hudAssists == nil {
+				b.hudAssists = map[string]int{}
+			}
+			b.hudAssists[l] = delta
+		}
 	}
 }
 

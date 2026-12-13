@@ -34,7 +34,7 @@ type Stock struct {
 // Reload is one reload of a weapon.
 type Reload struct {
 	Slot               string
-	StartTick, EndTick int
+	StartTick, EndTick int // EndTick is -1 if interrupted (e.g. death or round end)
 }
 
 // Equipped is a change of the slot in hand.
@@ -127,11 +127,16 @@ func Inventories(ops []Op) map[uint64]Inventory {
 			start := -1
 			for _, r := range sets[key{vm, PropIsReloading}] {
 				if r.v != 0 {
-					start = r.tick
+					if start < 0 {
+						start = r.tick
+					}
 				} else if start >= 0 {
 					inv.Reloads = append(inv.Reloads, Reload{w.slot, start, r.tick})
 					start = -1
 				}
+			}
+			if start >= 0 {
+				inv.Reloads = append(inv.Reloads, Reload{w.slot, start, -1})
 			}
 		}
 		for _, g := range []struct {
@@ -147,19 +152,38 @@ func Inventories(ops []Op) map[uint64]Inventory {
 	return res
 }
 
+type animSchemaHeader struct {
+	hash   uint32
+	len1   int
+	header [8]byte
+}
+
+var animSchemaHeaders = buildAnimSchemaHeaders()
+
+func buildAnimSchemaHeaders() []animSchemaHeader {
+	out := make([]animSchemaHeader, 0, len(AnimSchemas))
+	for h, sc := range AnimSchemas {
+		var hdr [8]byte
+		binary.LittleEndian.PutUint16(hdr[0:2], sc.Len1)
+		binary.LittleEndian.PutUint32(hdr[2:6], h)
+		binary.LittleEndian.PutUint16(hdr[6:8], sc.Len2)
+		out = append(out, animSchemaHeader{hash: h, len1: int(sc.Len1), header: hdr})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].hash < out[j].hash })
+	return out
+}
+
 // FindActorPosture looks for a player animation blob in an update record:
 // [u16 len1][u32 schema hash][u16 len2]. DetectAnimBlob also needs a marker that
 // most records do not have.
 func FindActorPosture(payload []byte) (ActorPosture, bool) {
-	for h, sc := range AnimSchemas {
-		head := binary.LittleEndian.AppendUint16(nil, sc.Len1)
-		head = binary.LittleEndian.AppendUint32(head, h)
-		head = binary.LittleEndian.AppendUint16(head, sc.Len2)
-		k := bytes.Index(payload, head)
-		if k < 0 || k+2+int(sc.Len1) > len(payload) {
+	for i := range animSchemaHeaders {
+		sc := &animSchemaHeaders[i]
+		k := bytes.Index(payload, sc.header[:])
+		if k < 0 || k+2+sc.len1 > len(payload) {
 			continue
 		}
-		a, ok := DecodeActorPosture(payload[k+2 : k+2+int(sc.Len1)])
+		a, ok := DecodeActorPosture(payload[k+2 : k+2+sc.len1])
 		if ok && a.Loco <= 15 && a.Gait <= 7 && a.Stance >= 0 {
 			return a, true
 		}

@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/SorrowXXX/r6-rec-reverse/format"
 )
@@ -52,8 +54,10 @@ const (
 	// Objects that are not in play wait at (0, 0, -100) or below. An attached
 	// object has a position relative to what carries it, near (0, 0, 0).
 	reserveZ = -50
-	// The traces of a weapon come every few frames while it fires.
-	sameShot = 0.1
+	// Identical trace updates of a weapon can repeat across frames; 40 ms
+	// deduplicates repeats while preserving high-RPM fire (up to ~1300 RPM -> 46 ms)
+	// and distinct pellets of a shotgun burst within the same packet.
+	sameShot = 0.04
 	// The origin of a shot is at the eyes: 1.3 m from the player position
 	// (median), less than 2.2 m in 99.9 % of 14 088 Y11S3 shots.
 	shooterRadius = 2.5
@@ -69,29 +73,48 @@ const (
 	isBroken  = "broken"
 )
 
+type rayKey struct {
+	origin [3]float32
+	dir    [3]float32
+	distM  float32
+}
+
+// playerLabelLess compares player labels deterministically by numeric player ID
+// ("P2" < "P10"), falling back to lexicographical order.
+func playerLabelLess(a, b string) bool {
+	if strings.HasPrefix(a, "P") && strings.HasPrefix(b, "P") {
+		na, errA := strconv.Atoi(a[1:])
+		nb, errB := strconv.Atoi(b[1:])
+		if errA == nil && errB == nil {
+			return na < nb
+		}
+	}
+	return a < b
+}
+
 // entity is an entity during the walk.
 type entity struct {
-	label   string // objects.csv, "" for the entities of the map
-	uid     uint64
-	class   uint32
-	base    format.SpawnHeader
-	free    bool // created without a parent: its positions are world positions
-	held    bool
-	broken  bool
-	pos     vec
-	hasPos  bool
-	quat    [4]float32
-	placed  string
-	word    int
-	lastRay float64
-	row     []string // last state, position included
-	key     string   // state and placed of the last row written
-	bin     int
-	pending bool
-	owner   string
-	panel   string  // panels.csv, for the entities of the map
-	from    float64 // creation and removal times
-	to      float64
+	label    string // objects.csv, "" for the entities of the map
+	uid      uint64
+	class    uint32
+	base     format.SpawnHeader
+	free     bool // created without a parent: its positions are world positions
+	held     bool
+	broken   bool
+	pos      vec
+	hasPos   bool
+	quat     [4]float32
+	placed   string
+	word     int
+	lastRays map[rayKey]float64
+	row      []string // last state, position included
+	key      string   // state and placed of the last row written
+	bin      int
+	pending  bool
+	owner    string
+	panel    string  // panels.csv, for the entities of the map
+	from     float64 // creation and removal times
+	to       float64
 }
 
 func (e *entity) state() string {
@@ -165,8 +188,21 @@ func (b *builder) world(hz float64) {
 	history := map[uint64][]*entity{} // a reference can be used again
 	var all []*entity
 	playerPos := map[string]vec{}
-	posture := map[string]string{}
-	actions := map[string]string{}
+	type postureKey struct {
+		stance string
+		lean   int
+		ads    bool
+		gait   string
+		loco   string
+	}
+	posture := map[string]postureKey{}
+	postureSeen := map[string]bool{}
+	actions := map[string][]string{}
+	type disableSample struct {
+		t      float64
+		player string
+	}
+	var disables []disableSample
 	created := 0
 
 	flush := func(e *entity) {
@@ -201,7 +237,7 @@ func (b *builder) world(hz float64) {
 			e.row, e.bin = row, bin
 			return
 		}
-		if e.row != nil && fmt.Sprint(row[2:]) == fmt.Sprint(e.row[2:]) {
+		if e.row != nil && slices.Equal(row[2:], e.row[2:]) {
 			return
 		}
 		e.row, e.bin, e.pending = row, bin, true
@@ -219,7 +255,7 @@ func (b *builder) world(hz float64) {
 			if !ok {
 				return
 			}
-			e = &entity{uid: h.ArchetypeUID, base: h, free: r.Payload[44] == 0, word: -1, lastRay: -1, from: t, to: math.Inf(1)}
+			e = &entity{uid: h.ArchetypeUID, base: h, free: r.Payload[44] == 0, word: -1, from: t, to: math.Inf(1)}
 			if n := len(h.Components); n > 0 {
 				e.class = h.Components[n-1]
 			}
@@ -258,17 +294,21 @@ func (b *builder) world(hz float64) {
 				playerPos[p.label] = toVec(x.Pos)
 			}
 			if a, ok := format.FindActorPosture(r.Payload); ok {
-				row := []string{p.label, stanceName(a.Stance), strconv.Itoa(a.Lean), strconv.FormatBool(a.ADSBlend > 0.5), a.GaitName(), a.LocoName()}
-				if k := fmt.Sprint(row); posture[p.label] != k {
-					posture[p.label] = k
-					add("posture.csv", append([]string{num(t)}, row...)...)
+				pk := postureKey{stanceName(a.Stance), a.Lean, a.ADSBlend > 0.5, a.GaitName(), a.LocoName()}
+				if !postureSeen[p.label] || posture[p.label] != pk {
+					postureSeen[p.label] = true
+					posture[p.label] = pk
+					add("posture.csv", num(t), p.label, pk.stance, strconv.Itoa(pk.lean), strconv.FormatBool(pk.ads), pk.gait, pk.loco)
 				}
 			}
 			if blob, _, ok := format.DetectAnimBlob(r.Payload); ok {
 				if a, ok := format.DecodePlayerActions(blob); ok {
+					if a.Disabling() {
+						disables = append(disables, disableSample{t: t, player: p.label})
+					}
 					row := actionRow(p.label, a)
-					if k := fmt.Sprint(row); actions[p.label] != k {
-						actions[p.label] = k
+					if prev, seen := actions[p.label]; !seen || !slices.Equal(prev, row) {
+						actions[p.label] = row
 						add("actions.csv", append([]string{num(t)}, row...)...)
 					}
 				}
@@ -307,25 +347,42 @@ func (b *builder) world(hz float64) {
 		}
 		if e.class == format.ClassWeapon {
 			for _, ray := range format.DecodeBulletRays(r.Payload) {
-				if e.lastRay >= 0 && t-e.lastRay < sameShot {
-					break
-				}
 				o := toVec(ray.Origin)
 				if o[2] < reserveZ {
 					continue // a weapon that is not in play
 				}
-				e.lastRay = t
+				rk := rayKey{origin: ray.Origin, dir: ray.Dir, distM: ray.DistM}
+				if e.lastRays != nil {
+					if prevT, seen := e.lastRays[rk]; seen && t-prevT < sameShot {
+						continue
+					}
+					if len(e.lastRays) > 32 {
+						for k, pt := range e.lastRays {
+							if t-pt >= sameShot {
+								delete(e.lastRays, k)
+							}
+						}
+					}
+				} else {
+					e.lastRays = map[rayKey]float64{}
+				}
+				e.lastRays[rk] = t
 				end := o
 				for i := range end {
 					end[i] += float64(ray.DistM) * float64(ray.Dir[i])
 				}
 				who, best := "", shooterRadius
-				for l, p := range playerPos {
-					if d, dead := deadAt[l]; dead && t > d+0.3 {
+				for _, pl := range b.players {
+					p, okPos := playerPos[pl.label]
+					if !okPos {
 						continue
 					}
-					if d := o.dist(p); d < best {
-						who, best = l, d
+					if d, dead := deadAt[pl.label]; dead && t > d+0.3 {
+						continue
+					}
+					d := o.dist(p)
+					if d < best || (d == best && d < shooterRadius && (who == "" || playerLabelLess(pl.label, who))) {
+						who, best = pl.label, d
 					}
 				}
 				add("shots.csv", append(append([]string{num(t), who, e.label}, o.cells()...), end.cells()...)...)
@@ -370,6 +427,23 @@ func (b *builder) world(hz float64) {
 			b.objectRows[i-1].owner = e.owner
 		}
 	}
+	if len(disables) > 0 {
+		for i := range b.events {
+			ev := &b.events[i]
+			if ev.kind == "defuser" && ev.target == "disabled" && ev.player == "" {
+				bestD := sameEvent + 1.0
+				bestP := ""
+				for _, ds := range disables {
+					if d := math.Abs(ds.t - ev.t); d <= sameEvent && d < bestD {
+						bestD, bestP = d, ds.player
+					}
+				}
+				if bestP != "" {
+					ev.player = bestP
+				}
+			}
+		}
+	}
 	b.watching(history, byPawn, deadAt)
 }
 
@@ -383,7 +457,8 @@ func stanceName(s int) string {
 
 // watching adds the camera or drone a living player looks at (H-326).
 func (b *builder) watching(history map[uint64][]*entity, byPawn map[uint64]*player, deadAt map[string]float64) {
-	last := map[string]string{}
+	last := map[string][4]string{}
+	seen := map[string]bool{}
 	for _, c := range b.ctrl {
 		l := b.labelOf(c.AccountID)
 		if !c.HasObserved() || c.Tick < 0 || l == "" {
@@ -393,21 +468,22 @@ func (b *builder) watching(history map[uint64][]*entity, byPawn map[uint64]*play
 		if !ok {
 			continue
 		}
-		row := []string{"", "", "", ""}
+		var row [4]string
 		if d, dead := deadAt[l]; byPawn[c.Observed] == nil && !(dead && t > d) {
 			for _, e := range history[c.Observed] {
 				if t < e.from-0.5 || t > e.to+0.5 {
 					continue
 				}
-				row = []string{e.label, "", "", ""}
+				row = [4]string{e.label, "", "", ""}
 				if e.label == "" {
 					copy(row[1:], toVec(e.base.Pos).cells())
 				}
 			}
 		}
-		if k := fmt.Sprint(row); k != last[l] && (last[l] != "" || row[0]+row[1] != "") {
-			last[l] = k
-			b.table("watching.csv", append([]string{num(t), l}, row...))
+		if (!seen[l] && (row[0] != "" || row[1] != "")) || (seen[l] && row != last[l]) {
+			seen[l] = true
+			last[l] = row
+			b.table("watching.csv", []string{num(t), l, row[0], row[1], row[2], row[3]})
 		}
 	}
 }
@@ -542,10 +618,18 @@ func (b *builder) inventory() {
 		}
 		for _, r := range v.Reloads {
 			t0, ok0 := b.seconds(r.StartTick)
-			t1, ok1 := b.seconds(r.EndTick)
-			if ok0 && ok1 {
-				b.table("reloads.csv", []string{num(t0), num(t1), l, r.Slot})
+			if !ok0 {
+				continue
 			}
+			end := ""
+			if r.EndTick >= 0 {
+				t1, ok1 := b.seconds(r.EndTick)
+				if !ok1 {
+					continue
+				}
+				end = num(t1)
+			}
+			b.table("reloads.csv", []string{num(t0), end, l, r.Slot})
 		}
 		for _, e := range v.Equipped {
 			if t, ok := b.seconds(e.Tick); ok {
@@ -567,7 +651,7 @@ var worldHeaders = map[string][]string{
 	"panels.csv":        {"panel", "x", "y", "z", "normal_x", "normal_y", "normal_z"},
 	"map_states.csv":    {"t", "x", "y", "z", "yaw", "state", "panel"},
 	"posture.csv":       {"t", "player", "stance", "lean", "ads", "gait", "movement"},
-	"actions.csv":       {"t", "player", "action", "phase", "item_id", "item"},
+	"actions.csv":       {"t", "player", "action", "phase", "item_id", "item", "reload_phase", "swap_phase", "rappel_phase", "observation_phase", "pickup_id", "pickup"},
 	"watching.csv":      {"t", "player", "object", "x", "y", "z"},
 	"effects.csv":       {"t", "t_end", "effect", "effect_id", "kind", "x", "y", "z"},
 	"effect_points.csv": {"t", "effect", "x", "y", "z"},
@@ -587,23 +671,33 @@ func (b *builder) table(name string, row []string) {
 }
 
 func (b *builder) worldConfidence() {
+	type timedRow struct {
+		t   float64
+		row []string
+	}
 	for name := range worldHeaders {
 		rows := b.worldRows[name]
-		if worldHeaders[name][0] == "t" {
-			sort.SliceStable(rows, func(i, j int) bool {
-				x, _ := strconv.ParseFloat(rows[i][0], 64)
-				y, _ := strconv.ParseFloat(rows[j][0], 64)
-				return x < y
-			})
+		if worldHeaders[name][0] == "t" && len(rows) > 1 {
+			buf := make([]timedRow, len(rows))
+			for i, r := range rows {
+				t, _ := strconv.ParseFloat(r[0], 64)
+				buf[i] = timedRow{t: t, row: r}
+			}
+			sort.SliceStable(buf, func(i, j int) bool { return buf[i].t < buf[j].t })
+			for i := range buf {
+				rows[i] = buf[i].row
+			}
 		}
-		if len(b.worldRows[name]) > 0 {
+		if len(rows) > 0 {
 			b.info.Confidence[name[:len(name)-len(".csv")]] = probable
 		}
 	}
 }
 
 // actionRow is one actions.csv row without the time: what the player is doing
-// with an item (H-420, H-422, H-447), named through format.ItemNames (H-448).
+// with an item (H-420, H-422, H-447), named through format.ItemNames (H-448),
+// plus enriched reload, weapon swap, rappel, observation, and pickup columns
+// appended after the original 6 columns for backward compatibility.
 func actionRow(player string, a format.PlayerActions) []string {
 	action := map[uint32]string{0: "none", 1: "throw", 7: "drone", 8: "deploy", 11: "ability"}[a.ItemCategory]
 	if action == "" {
@@ -617,5 +711,31 @@ func actionRow(player string, a format.PlayerActions) []string {
 	if a.ItemID != 0 {
 		id = strconv.Itoa(int(a.ItemID))
 	}
-	return []string{player, action, phase, id, format.ItemNames[a.ItemID].Name}
+	reload := map[uint32]string{0: "", 1: "empty", 2: "partial", 3: "shell", 5: "shell_end"}[a.ReloadPhase]
+	if reload == "" && a.ReloadPhase != 0 {
+		reload = strconv.Itoa(int(a.ReloadPhase))
+	}
+	swap := map[uint32]string{0: "", 1: "put_away", 2: "draw"}[a.SwapPhase]
+	if swap == "" && a.SwapPhase != 0 {
+		swap = strconv.Itoa(int(a.SwapPhase))
+	}
+	rappel := ""
+	switch a.RappelPhase {
+	case 0, 9:
+	case 1:
+		rappel = "still"
+	case 3:
+		rappel = "moving"
+	default:
+		rappel = strconv.Itoa(int(a.RappelPhase))
+	}
+	obs := map[uint32]string{0: "", 1: "raising", 2: "active", 3: "lowering"}[a.ObservationPhase]
+	if obs == "" && a.ObservationPhase != 0 {
+		obs = strconv.Itoa(int(a.ObservationPhase))
+	}
+	pickupID := ""
+	if a.PickupID != 0 {
+		pickupID = strconv.Itoa(int(a.PickupID))
+	}
+	return []string{player, action, phase, id, format.ItemNames[a.ItemID].Name, reload, swap, rappel, obs, pickupID, format.ItemNames[a.PickupID].Name}
 }

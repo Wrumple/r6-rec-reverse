@@ -302,3 +302,169 @@ func buildRawV8WithOneBlockPayload(blockPayload []byte) []byte {
 	b.Write(backing)
 	return b.Bytes()
 }
+
+// TestLegacyChunkedDecompressAdjacentFrames verifies that the legacy zstd
+// frame scanner does not overshoot by 4 bytes when two zstd frames are adjacent
+// or separated by short non-zstd padding.
+func TestLegacyChunkedDecompressAdjacentFrames(t *testing.T) {
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatalf("zstd.NewWriter: %v", err)
+	}
+	defer enc.Close()
+
+	// Build a minimal legacy plain-text "dissect" header that DecodeContainer
+	// rejects (so rec.Decode exercises the legacy decompressFrames path).
+	var hdr bytes.Buffer
+	hdr.WriteString("dissect")
+	hdr.Write([]byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0}) // two 7-zero runs
+	writeKV := func(k, v string) {
+		hdr.WriteByte(byte(len(k)))
+		hdr.Write([]byte{0, 0, 0, 0, 0, 0, 0})
+		hdr.WriteString(k)
+		hdr.WriteByte(byte(len(v)))
+		hdr.Write([]byte{0, 0, 0, 0, 0, 0, 0})
+		hdr.WriteString(v)
+	}
+	writeKV("version", "Y8S4_Test")
+	writeKV("teamscore1", "0")
+
+	part1 := []byte("FIRST_FRAME_PAYLOAD_0123456789")
+	part2 := []byte("SECOND_FRAME_PAYLOAD_ABCDEFGHIJ")
+	f1 := enc.EncodeAll(part1, nil)
+	f2 := enc.EncodeAll(part2, nil)
+
+	for _, tc := range []struct {
+		name string
+		sep  []byte
+	}{
+		{"adjacent", nil},
+		{"short_1B_sep", []byte{0xDE}},
+		{"short_2B_sep", []byte{0xDE, 0xAD}},
+		{"short_3B_sep", []byte{0xDE, 0xAD, 0xBE}},
+		{"4B_sep", []byte{0x11, 0x22, 0x33, 0x44}},
+		{"16B_sep", bytes.Repeat([]byte{0x55}, 16)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw bytes.Buffer
+			raw.Write(hdr.Bytes())
+			raw.Write(f1)
+			raw.Write(tc.sep)
+			raw.Write(f2)
+
+			rep, err := rec.Decode(bytes.NewReader(raw.Bytes()))
+			if err != nil {
+				t.Fatalf("rec.Decode(%s): %v", tc.name, err)
+			}
+			want := append(append([]byte(nil), part1...), part2...)
+			if !bytes.Equal(rep.Data, want) {
+				t.Fatalf("data = %q, want %q", rep.Data, want)
+			}
+		})
+	}
+}
+
+// TestV7ContainerMapsBlobsByBlockID verifies that parseV7Container resolves
+// segment blobs by their BackingID rather than positional index.
+func TestV7ContainerMapsBlobsByBlockID(t *testing.T) {
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatalf("zstd.NewWriter: %v", err)
+	}
+	defer enc.Close()
+
+	// Helper to build one V7 block payload (with 4-byte V7 stream prefix).
+	buildV7Block := func(firstFrame, lastFrame, kind uint32, recFrame uint32, payload []byte) []byte {
+		var b bytes.Buffer
+		var tmp [8]byte
+		wU32 := func(v uint32) { binary.LittleEndian.PutUint32(tmp[:4], v); b.Write(tmp[:4]) }
+		wU64 := func(v uint64) { binary.LittleEndian.PutUint64(tmp[:8], v); b.Write(tmp[:8]) }
+		wU32(firstFrame)
+		wU32(lastFrame)
+		wU64(1) // 1 stream
+		wU32(0) // V7 4-byte stream prefix
+		wU32(kind)
+		wU64(1)
+		b.WriteByte(0)
+		wU64(1) // 1 record
+		wU32(recFrame)
+		wU64(uint64(len(payload)))
+		b.Write(payload)
+		return b.Bytes()
+	}
+
+	var inner bytes.Buffer
+	var tmp [8]byte
+	wU32 := func(v uint32) { binary.LittleEndian.PutUint32(tmp[:4], v); inner.Write(tmp[:4]) }
+	wU64 := func(v uint64) { binary.LittleEndian.PutUint64(tmp[:8], v); inner.Write(tmp[:8]) }
+	wStr := func(s string) { wU64(uint64(len(s))); inner.WriteString(s) }
+
+	inner.WriteString("dissect\x00")
+	wU32(7) // V7
+	wStr("V7TEST")
+	wU32(0)
+	wU32(20)
+	wU64(1) // 1 header pair
+	wStr("version")
+	wStr("Y8S4_Test")
+	wU64(0) // opaque
+	// Frame times
+	wU32(2)
+	wU32(0)
+	wU64(0)
+	wU32(20)
+	wU64(math.Float64bits(1.0))
+	wU32(0) // aux
+	wU32(0) // hist rows
+	wU32(0) // hist blobs
+	wU32(0) // reg rows
+	wU32(0) // open blobs
+
+	// 2 blocks: Blocks[0] has BackingID=20, Blocks[1] has BackingID=10.
+	wU64(2)
+	wU32(0)
+	wU32(20)
+	wU32(1)
+	wU32(10)
+
+	// Blobs written in REVERSED order: blob 0 has blockID=10 (frames 10..20),
+	// blob 1 has blockID=20 (frames 0..9).
+	blob10 := buildV7Block(10, 20, 0x1C78F6E3, 15, []byte{0x04, 0x10, 0x00})
+	blob20 := buildV7Block(0, 9, 0x1C78F6E3, 5, []byte{0x04, 0x08, 0x00})
+	wU32(2) // nSegBlobs
+	wU32(uint32(len(blob10)))
+	wU32(10) // blockID = 10 -> belongs to Blocks[1]
+	inner.Write(blob10)
+	wU32(uint32(len(blob20)))
+	wU32(20) // blockID = 20 -> belongs to Blocks[0]
+	inner.Write(blob20)
+
+	uncompressed := inner.Bytes()
+	compressed := enc.EncodeAll(uncompressed, nil)
+	var v7 bytes.Buffer
+	v7.Write(compressed)
+	tableOff := uint64(v7.Len())
+	binary.LittleEndian.PutUint32(tmp[:4], 1) // nFrames = 1
+	v7.Write(tmp[:4])
+	binary.LittleEndian.PutUint32(tmp[:4], uint32(len(compressed)))
+	v7.Write(tmp[:4])
+	binary.LittleEndian.PutUint32(tmp[:4], uint32(len(uncompressed)))
+	v7.Write(tmp[:4])
+	binary.LittleEndian.PutUint64(tmp[:8], tableOff)
+	v7.Write(tmp[:8])
+	v7.Write([]byte{0x6D, 0x88, 0x5F, 0xE5, 0xB7, 0x9C, 0xA3, 0x21}) // V7 footer magic
+
+	c, _, err := rec.DecodeContainer(v7.Bytes())
+	if err != nil {
+		t.Fatalf("DecodeContainer(V7): %v", err)
+	}
+	if len(c.Blocks) != 2 {
+		t.Fatalf("got %d blocks, want 2", len(c.Blocks))
+	}
+	if c.Blocks[0].BackingID != 20 || c.Blocks[0].FirstFrame != 0 || c.Blocks[0].LastFrame != 9 || len(c.Blocks[0].Streams) != 1 || c.Blocks[0].Streams[0].Records[0].Frame != 5 {
+		t.Fatalf("Blocks[0] mis-mapped: %+v", c.Blocks[0])
+	}
+	if c.Blocks[1].BackingID != 10 || c.Blocks[1].FirstFrame != 10 || c.Blocks[1].LastFrame != 20 || len(c.Blocks[1].Streams) != 1 || c.Blocks[1].Streams[0].Records[0].Frame != 15 {
+		t.Fatalf("Blocks[1] mis-mapped: %+v", c.Blocks[1])
+	}
+}

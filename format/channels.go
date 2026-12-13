@@ -503,6 +503,24 @@ type FXSpawn struct {
 	Pos        [3]float32
 }
 
+// fxEntry is one parsed FXChannel payload shared by DecodeFXSpawns and Effects.
+type fxEntry struct {
+	spawns      []FXSpawn
+	posUpdates  []fxPosUpdate
+	ends        []uint32
+	cloudPoints []fxCloudPoint
+}
+
+type fxPosUpdate struct {
+	instanceID uint32
+	pos        [3]float32
+}
+
+type fxCloudPoint struct {
+	instanceID uint32
+	pos        [3]float32
+}
+
 // DecodeFXSpawns decodes bit-0 VFX spawns and bit-4 0x31B59556 world positions
 // from an FXChannel payload across all four seasonal wire eras: 1-byte mask
 // (36 B Y11S1+ and 24 B Y9S1-Y10S4), 2-byte mask (24 B Y8S2), and headerless
@@ -511,34 +529,46 @@ func DecodeFXSpawns(b []byte) ([]FXSpawn, error) {
 	if len(b) == 0 {
 		return nil, nil
 	}
+	ent, ok := parseFXEntry(b)
+	if !ok {
+		return nil, errShort
+	}
+	return ent.spawns, nil
+}
+
+func parseFXEntry(b []byte) (fxEntry, bool) {
+	if len(b) == 0 {
+		return fxEntry{}, true
+	}
 	for _, twoByte := range []bool{false, true} {
 		for _, stride := range []int{36, 24} {
 			if res, ok := decodeFXFlagged(b, twoByte, stride); ok {
-				return res, nil
+				return res, true
 			}
 		}
 	}
 	if res, ok := decodeFXHeaderless24(b); ok {
-		return res, nil
+		return res, true
 	}
-	return nil, errShort
+	return fxEntry{}, false
 }
 
 // decodeFXHeaderless24 decodes the Y8S1 headerless 7-list FXChannel era:
 // 7 unconditional u32-counted lists in order: spawns (24 B), ints (12 B),
 // floats (12 B), vec4s (24 B), quats (24 B), stops (7 B), cloud lists.
-func decodeFXHeaderless24(b []byte) ([]FXSpawn, bool) {
+func decodeFXHeaderless24(b []byte) (fxEntry, bool) {
 	p := 0
 	if p+4 > len(b) {
-		return nil, false
+		return fxEntry{}, false
 	}
 	cntU := binary.LittleEndian.Uint32(b[p:])
 	p += 4
 	if cntU > maxAuxItems || int(cntU) > (len(b)-p)/24 {
-		return nil, false
+		return fxEntry{}, false
 	}
 	cnt := int(cntU)
-	spawns := make([]FXSpawn, 0, cnt)
+	var out fxEntry
+	out.spawns = make([]FXSpawn, 0, cnt)
 	instIdx := make(map[uint32]int, cnt)
 	for i := 0; i < cnt; i++ {
 		sp := FXSpawn{
@@ -547,28 +577,28 @@ func decodeFXHeaderless24(b []byte) ([]FXSpawn, bool) {
 			EntityA:    binary.LittleEndian.Uint64(b[p+8:]),
 			InstanceID: binary.LittleEndian.Uint32(b[p+16:]),
 		}
-		instIdx[sp.InstanceID] = len(spawns)
-		spawns = append(spawns, sp)
+		instIdx[sp.InstanceID] = len(out.spawns)
+		out.spawns = append(out.spawns, sp)
 		p += 24
 	}
 	for _, sz := range [2]int{12, 12} {
 		if p+4 > len(b) {
-			return nil, false
+			return fxEntry{}, false
 		}
 		nU := binary.LittleEndian.Uint32(b[p:])
 		p += 4
 		if nU > uint32((len(b)-p)/sz) {
-			return nil, false
+			return fxEntry{}, false
 		}
 		p += int(nU) * sz
 	}
 	if p+4 > len(b) {
-		return nil, false
+		return fxEntry{}, false
 	}
 	nv4U := binary.LittleEndian.Uint32(b[p:])
 	p += 4
 	if nv4U > maxAuxItems || int(nv4U) > (len(b)-p)/24 {
-		return nil, false
+		return fxEntry{}, false
 	}
 	nv4 := int(nv4U)
 	for i := 0; i < nv4; i++ {
@@ -576,56 +606,75 @@ func decodeFXHeaderless24(b []byte) ([]FXSpawn, bool) {
 		par := binary.LittleEndian.Uint32(b[p+4:])
 		x, y, z := f32(b, p+8), f32(b, p+12), f32(b, p+16)
 		if par == VFXWorldPosHash && validWorldPos(x, y, z) {
+			pos := [3]float32{x, y, z}
+			out.posUpdates = append(out.posUpdates, fxPosUpdate{instanceID: inst, pos: pos})
 			if idx, ok := instIdx[inst]; ok {
-				spawns[idx].HasPos = true
-				spawns[idx].Pos = [3]float32{x, y, z}
+				out.spawns[idx].HasPos = true
+				out.spawns[idx].Pos = pos
 			}
 		}
 		p += 24
 	}
-	for _, sz := range [2]int{24, 7} {
-		if p+4 > len(b) {
-			return nil, false
-		}
-		nU := binary.LittleEndian.Uint32(b[p:])
-		p += 4
-		if nU > uint32((len(b)-p)/sz) {
-			return nil, false
-		}
-		p += int(nU) * sz
+	if p+4 > len(b) {
+		return fxEntry{}, false
+	}
+	nqU := binary.LittleEndian.Uint32(b[p:])
+	p += 4
+	if nqU > uint32((len(b)-p)/24) {
+		return fxEntry{}, false
+	}
+	p += int(nqU) * 24
+	if p+4 > len(b) {
+		return fxEntry{}, false
+	}
+	neU := binary.LittleEndian.Uint32(b[p:])
+	p += 4
+	if neU > uint32((len(b)-p)/7) {
+		return fxEntry{}, false
+	}
+	for i := 0; i < int(neU); i++ {
+		out.ends = append(out.ends, binary.LittleEndian.Uint32(b[p:]))
+		p += 7
 	}
 	if p+4 > len(b) {
-		return nil, false
+		return fxEntry{}, false
 	}
 	ncU := binary.LittleEndian.Uint32(b[p:])
 	p += 4
 	if ncU > maxAuxItems {
-		return nil, false
+		return fxEntry{}, false
 	}
 	nc := int(ncU)
 	for i := 0; i < nc; i++ {
 		if p+12 > len(b) {
-			return nil, false
+			return fxEntry{}, false
 		}
+		inst := binary.LittleEndian.Uint32(b[p:])
 		vcU := binary.LittleEndian.Uint32(b[p+8:])
 		p += 12
 		if vcU > uint32((len(b)-p)/16) {
-			return nil, false
+			return fxEntry{}, false
 		}
-		p += int(vcU) * 16
+		for j := 0; j < int(vcU); j++ {
+			x, y, z := f32(b, p), f32(b, p+4), f32(b, p+8)
+			if validWorldPos(x, y, z) {
+				out.cloudPoints = append(out.cloudPoints, fxCloudPoint{instanceID: inst, pos: [3]float32{x, y, z}})
+			}
+			p += 16
+		}
 	}
 	if p != len(b) {
-		return nil, false
+		return fxEntry{}, false
 	}
-	return spawns, true
+	return out, true
 }
 
-func decodeFXFlagged(b []byte, twoByte bool, stride int) ([]FXSpawn, bool) {
+func decodeFXFlagged(b []byte, twoByte bool, stride int) (fxEntry, bool) {
 	var fl uint16
 	var p int
 	if twoByte {
 		if len(b) < 2 {
-			return nil, false
+			return fxEntry{}, false
 		}
 		fl = binary.LittleEndian.Uint16(b[:2])
 		p = 2
@@ -633,19 +682,19 @@ func decodeFXFlagged(b []byte, twoByte bool, stride int) ([]FXSpawn, bool) {
 		fl = uint16(b[0])
 		p = 1
 	}
-	var spawns []FXSpawn
+	var out fxEntry
 	instIdx := map[uint32]int{}
 	if fl&0x01 != 0 {
 		if p+4 > len(b) {
-			return nil, false
+			return fxEntry{}, false
 		}
 		cntU := binary.LittleEndian.Uint32(b[p:])
 		p += 4
 		if cntU > maxAuxItems || int(cntU) > (len(b)-p)/stride {
-			return nil, false
+			return fxEntry{}, false
 		}
 		cnt := int(cntU)
-		spawns = make([]FXSpawn, 0, cnt)
+		out.spawns = make([]FXSpawn, 0, cnt)
 		for i := 0; i < cnt; i++ {
 			sp := FXSpawn{
 				Hash:       binary.LittleEndian.Uint32(b[p:]),
@@ -656,32 +705,32 @@ func decodeFXFlagged(b []byte, twoByte bool, stride int) ([]FXSpawn, bool) {
 			if stride == 36 {
 				sp.EntityB = binary.LittleEndian.Uint64(b[p+24:])
 			}
-			instIdx[sp.InstanceID] = len(spawns)
-			spawns = append(spawns, sp)
+			instIdx[sp.InstanceID] = len(out.spawns)
+			out.spawns = append(out.spawns, sp)
 			p += stride
 		}
 	}
 	for _, bit := range []uint16{0x04, 0x08} {
 		if fl&bit != 0 {
 			if p+4 > len(b) {
-				return nil, false
+				return fxEntry{}, false
 			}
 			nU := binary.LittleEndian.Uint32(b[p:])
 			p += 4
 			if nU > uint32((len(b)-p)/12) {
-				return nil, false
+				return fxEntry{}, false
 			}
 			p += int(nU) * 12
 		}
 	}
 	if fl&0x10 != 0 {
 		if p+4 > len(b) {
-			return nil, false
+			return fxEntry{}, false
 		}
 		nU := binary.LittleEndian.Uint32(b[p:])
 		p += 4
 		if nU > maxAuxItems || int(nU) > (len(b)-p)/24 {
-			return nil, false
+			return fxEntry{}, false
 		}
 		n := int(nU)
 		for i := 0; i < n; i++ {
@@ -689,62 +738,83 @@ func decodeFXFlagged(b []byte, twoByte bool, stride int) ([]FXSpawn, bool) {
 			par := binary.LittleEndian.Uint32(b[p+4:])
 			x, y, z := f32(b, p+8), f32(b, p+12), f32(b, p+16)
 			if par == VFXWorldPosHash && validWorldPos(x, y, z) {
+				pos := [3]float32{x, y, z}
+				out.posUpdates = append(out.posUpdates, fxPosUpdate{instanceID: inst, pos: pos})
 				if idx, ok := instIdx[inst]; ok {
-					spawns[idx].HasPos = true
-					spawns[idx].Pos = [3]float32{x, y, z}
+					out.spawns[idx].HasPos = true
+					out.spawns[idx].Pos = pos
 				}
 			}
 			p += 24
 		}
 	}
-	for _, cfg := range [2][2]int{{0x20, 24}, {0x02, 7}} {
-		if fl&uint16(cfg[0]) != 0 {
-			if p+4 > len(b) {
-				return nil, false
-			}
-			nU := binary.LittleEndian.Uint32(b[p:])
-			p += 4
-			if nU > uint32((len(b)-p)/cfg[1]) {
-				return nil, false
-			}
-			p += int(nU) * cfg[1]
+	if fl&0x20 != 0 {
+		if p+4 > len(b) {
+			return fxEntry{}, false
+		}
+		nU := binary.LittleEndian.Uint32(b[p:])
+		p += 4
+		if nU > uint32((len(b)-p)/24) {
+			return fxEntry{}, false
+		}
+		p += int(nU) * 24
+	}
+	if fl&0x02 != 0 {
+		if p+4 > len(b) {
+			return fxEntry{}, false
+		}
+		nU := binary.LittleEndian.Uint32(b[p:])
+		p += 4
+		if nU > uint32((len(b)-p)/7) {
+			return fxEntry{}, false
+		}
+		for i := 0; i < int(nU); i++ {
+			out.ends = append(out.ends, binary.LittleEndian.Uint32(b[p:]))
+			p += 7
 		}
 	}
 	if fl&0x40 != 0 {
 		if p+4 > len(b) {
-			return nil, false
+			return fxEntry{}, false
 		}
 		nU := binary.LittleEndian.Uint32(b[p:])
 		p += 4
-		if nU > uint32((len(b)-p)/12) {
-			return nil, false
+		if nU > maxAuxItems || nU > uint32((len(b)-p)/12) {
+			return fxEntry{}, false
 		}
 		n := int(nU)
 		for i := 0; i < n; i++ {
 			if p+12 > len(b) {
-				return nil, false
+				return fxEntry{}, false
 			}
+			inst := binary.LittleEndian.Uint32(b[p:])
 			vcU := binary.LittleEndian.Uint32(b[p+8:])
 			p += 12
 			if vcU > uint32((len(b)-p)/16) {
-				return nil, false
+				return fxEntry{}, false
 			}
-			p += int(vcU) * 16
+			for j := 0; j < int(vcU); j++ {
+				x, y, z := f32(b, p), f32(b, p+4), f32(b, p+8)
+				if validWorldPos(x, y, z) {
+					out.cloudPoints = append(out.cloudPoints, fxCloudPoint{instanceID: inst, pos: [3]float32{x, y, z}})
+				}
+				p += 16
+			}
 		}
 	}
 	if fl&0x80 != 0 {
 		if p+4 > len(b) {
-			return nil, false
+			return fxEntry{}, false
 		}
 		nU := binary.LittleEndian.Uint32(b[p:])
 		p += 4
-		if nU > uint32((len(b)-p)/6) {
-			return nil, false
+		if nU > maxAuxItems || nU > uint32((len(b)-p)/6) {
+			return fxEntry{}, false
 		}
 		n := int(nU)
 		for i := 0; i < n; i++ {
 			if p >= len(b) {
-				return nil, false
+				return fxEntry{}, false
 			}
 			var sz int
 			switch b[p] {
@@ -755,18 +825,18 @@ func decodeFXFlagged(b []byte, twoByte bool, stride int) ([]FXSpawn, bool) {
 			case 3:
 				sz = 41
 			default:
-				return nil, false
+				return fxEntry{}, false
 			}
 			if p+sz > len(b) {
-				return nil, false
+				return fxEntry{}, false
 			}
 			p += sz
 		}
 	}
 	if p != len(b) {
-		return nil, false
+		return fxEntry{}, false
 	}
-	return spawns, true
+	return out, true
 }
 
 // DecodeFXSpawnsVersioned decodes an FXChannel payload of the given
@@ -792,7 +862,7 @@ func DecodeFXSpawnsVersioned(b []byte, codeVer int) ([]FXSpawn, error) {
 	}
 	if codeVer != 0 && codeVer < CodeY8S2 {
 		if res, ok := decodeFXHeaderless24(b); ok {
-			return res, nil
+			return res.spawns, nil
 		}
 		return nil, errShort
 	}
@@ -846,7 +916,7 @@ type SoundStop struct {
 type SoundFrame struct {
 	Events    []SoundEvent
 	Positions []SoundPosition
-	Stops     []SoundStop // DecodeSoundChannel only
+	Stops     []SoundStop
 }
 
 // DecodeSoundChannel decodes list-0 sound starts (including 38-byte Wwise
@@ -1192,6 +1262,10 @@ func DecodeSoundChannelVersioned(b []byte, codeVer int) (SoundFrame, error) {
 			}
 			if prefixLen >= 53 {
 				ev.SoundUID = binary.LittleEndian.Uint64(b[cur+12:])
+				ev.PosXY = [2]float32{f32(b, cur+28), f32(b, cur+32)}
+				ev.KeyA = binary.LittleEndian.Uint16(b[cur+36:])
+				ev.Seq = binary.LittleEndian.Uint16(b[cur+38:])
+				ev.CarrierRef = binary.LittleEndian.Uint64(b[cur+40:])
 			}
 			cur += prefixLen
 			var wwise [2]uint32
@@ -1265,6 +1339,16 @@ func DecodeSoundChannelVersioned(b []byte, codeVer int) (SoundFrame, error) {
 		cur += 2
 		if cur+n*remSizes[bit-2] > len(b) {
 			return SoundFrame{}, errShort
+		}
+		if bit == 7 {
+			for i := 0; i < n; i++ {
+				r := b[cur+12*i:]
+				out.Stops = append(out.Stops, SoundStop{
+					SoundObj: binary.LittleEndian.Uint64(r),
+					KeyA:     binary.LittleEndian.Uint16(r[8:]),
+					Seq:      binary.LittleEndian.Uint16(r[10:]),
+				})
+			}
 		}
 		cur += n * remSizes[bit-2]
 	}

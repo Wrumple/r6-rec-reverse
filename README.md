@@ -96,8 +96,8 @@ validated independently.
   functions, or described in the documentation.
 - What a player is doing (item, reload, rope, revive…) is read by
   `format.DecodeY11S3PlayerActions` (Y11S3) and `format.DecodeY11S4PlayerActions`
-  (Y11S4, probable). The item in hand and its phase are in the export
-  (`actions.csv`).
+  (Y11S4, probable). `recexport` exports item, reload, swap, rappel, observation,
+  and pickup actions in `actions.csv`.
 - Player positions and aim are read by `format.PlayerSamples`. Full trajectories
   of players and drones (position, orientation, aim, posture, death, last hit)
   are read by `format.PlayerMovement` and `format.EntityMovement`.
@@ -123,12 +123,20 @@ which is never written. Keep the rounds of a match in the same folder.
 | Option | Meaning |
 |---|---|
 | `-o` | output folder |
+| `-jobs` | parallel worker count (default: number of CPUs) |
 | `-with-identity` | also write `identity.json` in each round folder. Off by default, see [Privacy](#privacy) |
 | `-hz` | maximum position rows per second and per player, 10 by default; `0` keeps every update |
 
+**`match.json`**: written once per match folder (`match-01/match.json`) with the
+map, mode, exported rounds, score progression, deduplicated operator bans, and
+anonymous per-player match stats (`P1`…: rounds played, operators, K/D/A,
+headshots, opening kills/deaths, downs, revives, plants, defuses).
+
 **`round.json`**: season, game version and build, map, mode, match type, playlist,
 game settings, round number, planned rounds and overtime, score before and after
-the round, winning team, phases with their duration, operator bans, `confidence` of
+the round, winning team, phases with their duration, operator bans, recording
+duration and round summary (`kills`, `headshots`, `suicides`, `teamkills`,
+`downs`, `revives`, defuser flags, `opening_kill`), `confidence` of
 each field and column, and `warnings`. Read the warnings: they say what is missing.
 `map_id`, `mode_id`, `playlist_category`, `settings` and `match_result` are raw values
 of the game; `null` means not in the file. We do not know what `match_result` means.
@@ -195,7 +203,7 @@ kill is `confirmed` when the kill feed shows the same killer, victim and headsho
 | `effect_points.csv` | points of a cloud (gas, fire, swarm): `t`, `effect`, `x`, `y`, `z` |
 | `pings.csv` | `t`, `player`, `kind` (`yellow`, `red` or `smart`), `x`, `y`, `z` |
 | `posture.csv` | `t`, `player`, `stance`, `lean` (`-1`, `0`, `1`), `ads` (aims down sights), `gait`, `movement`. One row per change |
-| `actions.csv` | Y11S3 and Y11S4 (Y11S4 probable): `t`, `player`, `action` (`throw`, `deploy`, `drone`, `ability`, `none`), `phase` (`take_out`, `hold`, `release`, `placing`, `put_away`, or the game's number), `item_id`, `item` (gadget or ability name, empty if not named yet). One row per change |
+| `actions.csv` | Y11S3 and Y11S4 (Y11S4 probable): `t`, `player`, `action` (`throw`, `deploy`, `drone`, `ability`, `none`), `phase` (`take_out`, `hold`, `release`, `placing`, `put_away`, or the game's number), `item_id`, `item` (gadget or ability name, empty if not named yet), `reload_phase`, `swap_phase`, `rappel_phase`, `observation_phase`, `pickup_id`, `pickup`. One row per change |
 | `watching.csv` | camera or drone a living player looks at: `t`, `player`, `object`, or `x`, `y`, `z` for a camera of the map. All empty = back to the character |
 | `inventory.csv` | `t`, `player`, `slot`, `count` (rounds in the weapon, or gadgets left), `reserve`, `max` |
 | `reloads.csv` | `t`, `t_end`, `player`, `slot` |
@@ -339,9 +347,10 @@ format/              exact parsers: prelude + channels, HUDChannel operations & 
                      TimelineChannel typed events, WorldChannel round phases,
                      player positions and aim
 internal/rectest/    synthetic data for the tests only
-cmd/coverage/        byte-level coverage of one or many replays (grammars + knowledge base in rules.go)
-cmd/recexport/       export replays to JSON and CSV, without player names
-cmd/recdump/         print a replay's layout, optionally write the decompressed stream
+cmd/coverage/        byte-level coverage of one or many replays (-jobs, -diff, -fail-on-regress)
+cmd/recexport/       export replays to match.json, round.json and CSVs (-jobs), without player names
+cmd/recdump/         inspect a replay's layout, channels (-channel, -tick, -hash, -json), or dump stream
+cmd/recvalidate/     cross-channel consistency and corpus integrity checker (-jobs, -json)
 docs/STATUS.md       coverage numbers and known issues
 docs/FORMAT.md       the format specification
 docs/CONTROLLED_REPLAYS.md   custom-game protocols that would settle the remaining fields
@@ -355,7 +364,11 @@ Requires Go 1.23+.
 
 ```bash
 go run ./cmd/recdump -o round.bin path/to/Match-…-R01.rec
+go run ./cmd/recdump -channel timeline -tick 100:500 -json path/to/Match-…-R01.rec
+go run ./cmd/recdump -hash 0xC9762625
 go run ./cmd/coverage -top 30 path/to/replay-folder
+go run ./cmd/coverage -diff base.json -fail-on-regress path/to/replay-folder
+go run ./cmd/recvalidate -json path/to/replay-folder
 go run ./cmd/recexport -o result path/to/replay-folder
 ```
 

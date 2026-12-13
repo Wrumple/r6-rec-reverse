@@ -702,7 +702,7 @@ func TestExportHasNoIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := 4 * (9 + len(worldHeaders)); files != want {
+	if want := 4*(9+len(worldHeaders)) + 3; files != want { // +3 match.json rollups
 		t.Errorf("%d files written, want %d", files, want)
 	}
 	// Control: the secrets are in the input, so the search above can find them.
@@ -879,5 +879,356 @@ func TestDefenseWon(t *testing.T) {
 		if got := b.defenseWon(); got != c.want {
 			t.Errorf("winner %v: %v, want %v", c.winner, got, c.want)
 		}
+	}
+}
+
+func TestY11S4SuicideAndY11S2DownsRevives(t *testing.T) {
+	// 1. Y11S4 TimelineSuicide (kind 3) must emit kill with player == target.
+	tlS4, err := rectest.EncodeTimelineY11S3([]format.TimelineEventY11S3{
+		{Kind: 3, Tick: 300, WeaponID: 133651070436, SourceID: bravo.pawn(), Target: format.TimelineSeat{PlayerID: bravo.account}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := t.TempDir()
+	out := filepath.Join(t.TempDir(), "res")
+	writeFile(t, filepath.Join(in, "Match-s4-R01.rec"), testReplay(t, "Y11S4_Alpha05", 0, [][]byte{tlS4}, alpha, bravo, noName, missing))
+
+	// 2. Y11S2 multi-list timeline must export Kills, Downs AND Revives.
+	var y2 bytes.Buffer
+	wU32 := func(v uint32) { y2.Write(u32s(nil, v)) }
+	wU64 := func(v uint64) { y2.Write(u64s(nil, v)) }
+	wSeat := func(pid uint64) { wU64(pid); wU64(0); wU32(3) }
+	wU32(1) // 1 kill
+	wU32(300)
+	wU32(1)
+	wSeat(alpha.account)
+	wSeat(bravo.account)
+	wU64(ak12)
+	wU64(alpha.pawn())
+	y2.WriteByte(1)
+	wU32(1) // 1 down (matches frame 200 bravo dbno)
+	wU32(198)
+	wSeat(alpha.account)
+	wSeat(bravo.account)
+	wU64(alpha.pawn())
+	wU32(1) // 1 revive (matches frame 700 missing revive)
+	wU32(699)
+	wSeat(alpha.account)
+	wSeat(missing.account)
+	wU64(alpha.pawn())
+	wU32(0) // 0 phases
+	wU32(0) // 0 defusers (5th subtable, H-414)
+	writeFile(t, filepath.Join(in, "Match-s2-R01.rec"), testReplay(t, "Y11S2_Alpha01", 0, [][]byte{y2.Bytes()}, alpha, bravo, noName, missing))
+
+	var so, se bytes.Buffer
+	if code := run([]string{"-o", out, in}, &so, &se); code != 0 {
+		t.Fatalf("exit=%d err=%s", code, se.String())
+	}
+
+	// Find which match folder is s2 and which is s4 via round.json season.
+	var dirS2, dirS4 string
+	for _, m := range []string{"match-01", "match-02"} {
+		d := filepath.Join(out, m, "round-01")
+		in := readInfo(t, filepath.Join(d, "round.json"))
+		if in.Season == "Y11S2" {
+			dirS2 = d
+		} else if in.Season == "Y11S4" {
+			dirS4 = d
+		}
+	}
+	if dirS2 == "" || dirS4 == "" {
+		t.Fatalf("missing exported seasons: dirS2=%q dirS4=%q", dirS2, dirS4)
+	}
+
+	// Verify Y11S4 suicide exported as kill with player == target == P2.
+	foundSuicide := false
+	for _, row := range readCSV(t, filepath.Join(dirS4, "events.csv"))[1:] {
+		if row[1] == "kill" && row[2] == "P2" && row[3] == "P2" && row[4] == "Frag Grenade" {
+			foundSuicide = true
+		}
+	}
+	if !foundSuicide {
+		t.Fatalf("Y11S4 suicide not exported in events.csv: %v", readCSV(t, filepath.Join(dirS4, "events.csv")))
+	}
+	infoS4 := readInfo(t, filepath.Join(dirS4, "round.json"))
+	if infoS4.Summary == nil || infoS4.Summary.Suicides != 1 {
+		t.Fatalf("Y11S4 round.json summary suicides = %+v", infoS4.Summary)
+	}
+
+	// Verify Y11S2 downs and revives attributed to P1.
+	wantS2 := map[string]bool{
+		"0.8 dbno P1 P2":   true,
+		"2.8 revive P1 P4": true,
+	}
+	for _, row := range readCSV(t, filepath.Join(dirS2, "events.csv"))[1:] {
+		delete(wantS2, strings.Join(row[:4], " "))
+	}
+	if len(wantS2) > 0 {
+		t.Fatalf("Y11S2 missing attributed downs/revives: %v\nall=%v", wantS2, readCSV(t, filepath.Join(dirS2, "events.csv")))
+	}
+}
+
+func TestShotsMultiPelletHighRPMAndDeterministicTieBreak(t *testing.T) {
+	// Two players standing at the EXACT same position (1, 0, 2) -> equidistant to shot origin (1, 0, 3.5).
+	// P1 (alpha) and P2 (bravo): tie-break must ALWAYS select P1 across repeated runs.
+	c := &rec.Container{
+		Version: 8, Label: "UNKNOWN", FirstFrame: 0, LastFrame: 200,
+		Header: rec.Header{Pairs: []rec.Pair{
+			{Key: "version", Value: "Y11S1_Alpha03"},
+			{Key: "code", Value: "9838928"},
+			{Key: "worldid", Value: "231702797556"},
+			{Key: "gamemodeid", Value: "327933806"},
+			{Key: "matchtype", Value: "2"},
+			{Key: "roundnumber", Value: "0"},
+			{Key: "startingteamscore0", Value: "0"},
+			{Key: "startingteamscore1", Value: "0"},
+			{Key: "teamscore0", Value: "1"},
+			{Key: "teamscore1", Value: "0"},
+			{Key: "playerid", Value: strconv.FormatUint(alpha.account, 10)},
+			{Key: "team", Value: "0"},
+			{Key: "alliance", Value: "3"},
+			{Key: "rolename", Value: "ASH"},
+			{Key: "playerid", Value: strconv.FormatUint(bravo.account, 10)},
+			{Key: "team", Value: "1"},
+			{Key: "alliance", Value: "4"},
+			{Key: "rolename", Value: "MIRA"},
+		}},
+	}
+	for i := uint32(0); i <= 200; i++ {
+		c.FrameTimes = append(c.FrameTimes, rec.FrameTime{Frame: i, Seconds: float64(i) * 0.01}) // 10 ms/frame
+	}
+	// Multi-pellet shotgun packet: 3 distinct rays inside ONE EntityChannel update payload!
+	pellet := func(dir [3]float32, dist float32) []byte {
+		b := append([]byte{6, 0, 0}, floats(1, 0, 3.5, 1, dir[0], dir[1], dir[2], 0, dist, 0)...)
+		return append(append(b, make([]byte, 4)...), 3, 0x10, 0)
+	}
+	var shotgunBody []byte
+	shotgunBody = append(shotgunBody, 0x20, 0)
+	shotgunBody = append(shotgunBody, pellet([3]float32{0, 1, 0}, 10)...)
+	shotgunBody = append(shotgunBody, pellet([3]float32{1, 0, 0}, 11)...)
+	shotgunBody = append(shotgunBody, pellet([3]float32{0, 0, 1}, 12)...)
+
+	spawns := []byte{3, 0}
+	spawns = append(spawns, spawn(alpha.pawn())...)
+	spawns = append(spawns, spawn(bravo.pawn())...)
+	spawns = append(spawns, object(objRef+2, 7000000009, format.ClassWeapon)...)
+
+	ctrl := []byte{2}
+	ctrl = u64s(ctrl, alpha.account)
+	ctrl = u64s(append(ctrl, 0x01, 0x02), alpha.pawn())
+	ctrl = u64s(ctrl, bravo.account)
+	ctrl = u64s(append(ctrl, 0x01, 0x02), bravo.pawn())
+
+	// Interrupted reload on alpha (starts at frame 20, never ends) + completed reload on frame 10..15.
+	hudOpen := hud(0,
+		set(alpha.vm(), format.PropAccountID, u64s(nil, alpha.account)),
+		ref(alpha.vm(), format.PropPlayerLoadoutVM, 0xC1, 0),
+		ref(0xC1, format.PropPrimaryWeaponVM, 0xC2, 0),
+		ref(0xC2, format.PropWeaponAmmoVM, 0xC3, 0),
+	)
+
+	add := func(kind uint32, opening []byte, recs ...rec.Record) {
+		n := uint32(len(c.RegistryRows) + 1)
+		c.RegistryRows = append(c.RegistryRows, rec.RegistryRow{Key: uint64(n), Kind: kind, LastFrame: 200, BackingID: n, Payload: opening})
+		if len(c.Blocks) == 0 {
+			c.Blocks = []rec.Block{{LastFrame: 200}}
+		}
+		c.Blocks[0].Streams = append(c.Blocks[0].Streams, rec.Stream{Kind: kind, Key: uint64(n), Records: recs})
+	}
+	add(format.HUDChannel, hudOpen,
+		rec.Record{Frame: 10, Data: hud(0, set(0xC2, format.PropIsReloading, []byte{1}))},
+		rec.Record{Frame: 15, Data: hud(0, set(0xC2, format.PropIsReloading, []byte{0}))},
+		rec.Record{Frame: 20, Data: hud(0, set(0xC2, format.PropIsReloading, []byte{1}))}, // interrupted reload
+	)
+	add(format.ControllerChannel, ctrl, rec.Record{Frame: 1, Data: ctrl})
+	add(format.EntityChannel, spawns,
+		rec.Record{Frame: 5, Data: move(alpha.pawn(), 1, 0, 2)},
+		rec.Record{Frame: 5, Data: move(bravo.pawn(), 1, 0, 2)}, // exact distance tie with alpha
+		// Frame 10 (0.10s): 3-pellet shotgun burst in a single packet -> all 3 emitted!
+		rec.Record{Frame: 10, Data: update(objRef+2, shotgunBody...)},
+		// Frame 12 (0.12s, +20ms): identical repeat of pellet 1 -> deduped!
+		rec.Record{Frame: 12, Data: update(objRef+2, shot([3]float32{1, 0, 3.5}, [3]float32{0, 1, 0}, 10)...)},
+		// Frame 15 (0.15s, +50ms = 1200 RPM): high-RPM shot -> MUST be emitted!
+		rec.Record{Frame: 15, Data: update(objRef+2, shot([3]float32{1, 0, 3.5}, [3]float32{0, 1, 0}, 10)...)},
+	)
+
+	raw, err := rectest.EncodeV8(c, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := t.TempDir()
+	out := filepath.Join(t.TempDir(), "res")
+	writeFile(t, filepath.Join(in, "Match-shots-R01.rec"), raw)
+
+	var so, se bytes.Buffer
+	if code := run([]string{"-o", out, in}, &so, &se); code != 0 {
+		t.Fatalf("exit=%d err=%s", code, se.String())
+	}
+	shots := readCSV(t, filepath.Join(out, "match-01", "round-01", "shots.csv"))[1:]
+	if len(shots) != 4 {
+		t.Fatalf("got %d shots, want 4 (3 shotgun pellets + 1 high-RPM shot; 20ms repeat deduped): %v", len(shots), shots)
+	}
+	for i, row := range shots {
+		if row[1] != "P1" {
+			t.Fatalf("shot[%d] tie-break shooter = %q, want deterministic P1", i, row[1])
+		}
+	}
+	// Verify interrupted reload emitted with empty t_end.
+	reloads := readCSV(t, filepath.Join(out, "match-01", "round-01", "reloads.csv"))[1:]
+	wantReloads := [][]string{
+		{"0.1", "0.15", "P1", "primary_weapon"},
+		{"0.2", "", "P1", "primary_weapon"},
+	}
+	if !reflect.DeepEqual(reloads, wantReloads) {
+		t.Fatalf("reloads = %v, want %v", reloads, wantReloads)
+	}
+}
+
+func TestPreY9S4SoundChannelExport(t *testing.T) {
+	// Pre-Y8S2 sound entry (code < CodeY8S2): 37 B prefix, 1 Wwise slot, + bit-7 stop.
+	var startPay, stopPay bytes.Buffer
+	var tmp [8]byte
+	binary.LittleEndian.PutUint16(tmp[:2], 0x0001)
+	startPay.Write(tmp[:2])
+	binary.LittleEndian.PutUint16(tmp[:2], 1)
+	startPay.Write(tmp[:2])
+	var pref [37]byte
+	binary.LittleEndian.PutUint64(pref[0:8], alpha.pawn())
+	binary.LittleEndian.PutUint32(pref[32:36], 4)
+	startPay.Write(pref[:])
+	startPay.Write([]byte{0}) // 0 extensions in slot 0
+
+	binary.LittleEndian.PutUint16(tmp[:2], 0x0080) // bit 7 stop
+	stopPay.Write(tmp[:2])
+	binary.LittleEndian.PutUint16(tmp[:2], 1)
+	stopPay.Write(tmp[:2])
+	binary.LittleEndian.PutUint64(tmp[:8], alpha.pawn())
+	stopPay.Write(tmp[:8])
+	stopPay.Write([]byte{0, 0, 0, 0})
+
+	c := &rec.Container{
+		Version: 8, Label: "UNKNOWN", FirstFrame: 0, LastFrame: 100,
+		Header: rec.Header{Pairs: []rec.Pair{
+			{Key: "version", Value: "Y8S1_Alpha01"},
+			{Key: "code", Value: strconv.Itoa(format.CodeY8S2 - 1)},
+			{Key: "roundnumber", Value: "0"},
+			{Key: "playerid", Value: strconv.FormatUint(alpha.account, 10)},
+		}},
+	}
+	for i := uint32(0); i <= 100; i++ {
+		c.FrameTimes = append(c.FrameTimes, rec.FrameTime{Frame: i, Seconds: float64(i) * 0.01})
+	}
+	ctrl := u64s(append(u64s([]byte{1}, alpha.account), 0x01, 0x02), alpha.pawn())
+	c.RegistryRows = []rec.RegistryRow{
+		{Key: 1, Kind: format.ControllerChannel, LastFrame: 100, BackingID: 1, Payload: ctrl},
+		{Key: 2, Kind: format.SoundChannel, LastFrame: 100, BackingID: 2},
+	}
+	c.Blocks = []rec.Block{{
+		LastFrame: 100,
+		Streams: []rec.Stream{
+			{Kind: format.ControllerChannel, Key: 1, Records: []rec.Record{{Frame: 1, Data: ctrl}}},
+			{Kind: format.SoundChannel, Key: 2, Records: []rec.Record{
+				{Frame: 10, Data: startPay.Bytes()},
+				{Frame: 20, Data: stopPay.Bytes()},
+			}},
+		},
+	}}
+	raw, err := rectest.EncodeV8(c, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := t.TempDir()
+	out := filepath.Join(t.TempDir(), "res")
+	writeFile(t, filepath.Join(in, "Match-old-R01.rec"), raw)
+
+	var so, se bytes.Buffer
+	if code := run([]string{"-o", out, in}, &so, &se); code != 0 {
+		t.Fatalf("exit=%d err=%s", code, se.String())
+	}
+	snd := readCSV(t, filepath.Join(out, "match-01", "round-01", "sounds.csv"))[1:]
+	if len(snd) != 1 || snd[0][0] != "0.1" || snd[0][1] != "0.2" || snd[0][3] != "4" || snd[0][4] != "P1" {
+		t.Fatalf("pre-Y9S4 sounds.csv = %v", snd)
+	}
+}
+
+func TestParallelJobsDeterminismAndMatchJSON(t *testing.T) {
+	in, out1, _ := exportFixture(t)
+	out4 := filepath.Join(t.TempDir(), "parallel")
+	var so1, se1, so4, se4 bytes.Buffer
+	outSeq := filepath.Join(t.TempDir(), "seq")
+	if code := run([]string{"-jobs", "1", "-o", outSeq, in}, &so1, &se1); code != 0 {
+		t.Fatalf("jobs=1 exit=%d err=%s", code, se1.String())
+	}
+	if code := run([]string{"-jobs", "4", "-o", out4, in}, &so4, &se4); code != 0 {
+		t.Fatalf("jobs=4 exit=%d err=%s", code, se4.String())
+	}
+	if so1.String() != so4.String() || se1.String() != se4.String() {
+		t.Fatalf("stdout/stderr differed between -jobs 1 and -jobs 4:\nso1=%s\nso4=%s\nse1=%s\nse4=%s", so1.String(), so4.String(), se1.String(), se4.String())
+	}
+	// Every single file across the entire output tree must match byte-for-byte.
+	err := filepath.WalkDir(outSeq, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(outSeq, path)
+		a, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		b, err := os.ReadFile(filepath.Join(out4, rel))
+		if err != nil {
+			t.Errorf("missing file in -jobs 4 output: %s", rel)
+			return nil
+		}
+		if !bytes.Equal(a, b) {
+			t.Errorf("file %s differs between -jobs 1 and -jobs 4", rel)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify match.json rollup for match-01 (2 exported rounds: round-01 and round-03).
+	rawMatch, err := os.ReadFile(filepath.Join(out1, "match-01", "match.json"))
+	if err != nil {
+		t.Fatalf("read match.json: %v", err)
+	}
+	var ms matchSummary
+	if err := json.Unmarshal(rawMatch, &ms); err != nil {
+		t.Fatalf("unmarshal match.json: %v", err)
+	}
+	if ms.Map != "Oregon" || ms.Mode != "Bomb" || ms.RoundsExported != 2 || len(ms.Rounds) != 2 || len(ms.ScoreProgression) != 2 {
+		t.Fatalf("match.json header = %+v", ms)
+	}
+	if len(ms.Bans) != 1 || ms.Bans[0] != (ban{"FUZE", "attack"}) {
+		t.Fatalf("match.json bans = %+v", ms.Bans)
+	}
+	byP := map[string]matchPlayerStats{}
+	for _, ps := range ms.Players {
+		byP[ps.Player] = ps
+	}
+	// P1 (alpha) played both rounds, got opening kill + headshot + 2 kills in round 1 and 1 kill in round 3.
+	if byP["P1"].RoundsPlayed != 2 || byP["P1"].Kills < 3 || byP["P1"].Headshots < 2 || byP["P1"].OpeningKills != 2 {
+		t.Fatalf("match.json P1 stats = %+v", byP["P1"])
+	}
+	// Verify match-03 (Y11S4) credits plant to P1 and assists/downs/revives cleanly.
+	rawM3, err := os.ReadFile(filepath.Join(out1, "match-03", "match.json"))
+	if err != nil {
+		t.Fatalf("read match-03/match.json: %v", err)
+	}
+	var ms3 matchSummary
+	if err := json.Unmarshal(rawM3, &ms3); err != nil {
+		t.Fatalf("unmarshal match-03/match.json: %v", err)
+	}
+	m3P1 := matchPlayerStats{}
+	for _, ps := range ms3.Players {
+		if ps.Player == "P1" {
+			m3P1 = ps
+		}
+	}
+	if m3P1.Plants != 1 || m3P1.Downs != 1 || m3P1.Revives != 1 || m3P1.OpeningKills != 1 {
+		t.Fatalf("match-03 P1 stats = %+v", m3P1)
 	}
 }

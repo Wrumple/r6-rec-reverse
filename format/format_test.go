@@ -219,3 +219,137 @@ func TestOperatorBans(t *testing.T) {
 		t.Fatalf("unexpected ban: %+v", b)
 	}
 }
+
+func TestOperatorBansProgressiveMultiTick(t *testing.T) {
+	u32b := func(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
+	u64b := func(v uint64) []byte { return binary.LittleEndian.AppendUint64(nil, v) }
+
+	// Progressive bans: Team0[0] & Team1[0] set in prelude (-1), Team0[1] added at tick 50,
+	// Team1[0] replaced at tick 80. All 3 active slots must be returned.
+	ops := []Op{
+		// Prelude: Team0[0] = 0x1001, Team1[0] = 0x2001
+		{Tick: -1, Code: OpArrayRef, Obj: 0x100, Hash: PropTeam0Bans, Idx: 0, Ref2: 0x1000, Hash2: ClassBanSlotVM},
+		{Tick: -1, Code: OpRefObj, Obj: 0x1000, Hash: PropBanOperator, Ref2: 0x1001},
+		{Tick: -1, Code: OpSet, Obj: 0x1000, Hash: PropBanState, Val: u32b(3)},
+		{Tick: -1, Code: OpSet, Obj: 0x1001, Hash: PropIsAttacker, Val: []byte{1}},
+		{Tick: -1, Code: OpSet, Obj: 0x1001, Hash: PropOperatorPortraitSm, Val: u64b(0x1111)},
+
+		{Tick: -1, Code: OpArrayRef, Obj: 0x100, Hash: PropTeam1Bans, Idx: 0, Ref2: 0x2000, Hash2: ClassBanSlotVM},
+		{Tick: -1, Code: OpRefObj, Obj: 0x2000, Hash: PropBanOperator, Ref2: 0x2001},
+		{Tick: -1, Code: OpSet, Obj: 0x2000, Hash: PropBanState, Val: u32b(3)},
+		{Tick: -1, Code: OpSet, Obj: 0x2001, Hash: PropOperatorPortraitSm, Val: u64b(0x2222)},
+
+		// Tick 50: progressive Team0[1] added
+		{Tick: 50, Code: OpArrayRef, Obj: 0x100, Hash: PropTeam0Bans, Idx: 1, Ref2: 0x1100, Hash2: ClassBanSlotVM},
+		{Tick: 50, Code: OpRefObj, Obj: 0x1100, Hash: PropBanOperator, Ref2: 0x1101},
+		{Tick: 50, Code: OpSet, Obj: 0x1100, Hash: PropBanState, Val: u32b(3)},
+		{Tick: 50, Code: OpSet, Obj: 0x1101, Hash: PropOperatorPortraitSm, Val: u64b(0x3333)},
+
+		// Tick 80: Team1[0] replaced with 0x2200
+		{Tick: 80, Code: OpArrayRef, Obj: 0x100, Hash: PropTeam1Bans, Idx: 0, Ref2: 0x2200, Hash2: ClassBanSlotVM},
+		{Tick: 80, Code: OpRefObj, Obj: 0x2200, Hash: PropBanOperator, Ref2: 0x2201},
+		{Tick: 80, Code: OpSet, Obj: 0x2200, Hash: PropBanState, Val: u32b(3)},
+		{Tick: 80, Code: OpSet, Obj: 0x2201, Hash: PropOperatorPortraitSm, Val: u64b(0x4444)},
+	}
+	bans := OperatorBans(ops)
+	if len(bans) != 3 {
+		t.Fatalf("got %d bans, want 3: %+v", len(bans), bans)
+	}
+	if bans[0].TeamSlot != 0 || bans[0].Index != 0 || bans[0].PortraitID != 0x1111 || bans[0].Tick != -1 {
+		t.Fatalf("ban[0] = %+v", bans[0])
+	}
+	if bans[1].TeamSlot != 0 || bans[1].Index != 1 || bans[1].PortraitID != 0x3333 || bans[1].Tick != 50 {
+		t.Fatalf("ban[1] = %+v", bans[1])
+	}
+	if bans[2].TeamSlot != 1 || bans[2].Index != 0 || bans[2].PortraitID != 0x4444 || bans[2].Tick != 80 {
+		t.Fatalf("ban[2] = %+v", bans[2])
+	}
+}
+
+func TestEffectsTwoByteMaskBit7Y8StrideAndTrailing(t *testing.T) {
+	// Entry 1: 2-byte mask (bit 0 + bit 4 + bit 7) with 24-byte Y8/Y9 bit-0 stride.
+	var e1 []byte
+	e1 = binary.LittleEndian.AppendUint16(e1, 0x0091) // bits 0, 4, 7
+	// Bit 0: 1 spawn, 24 B stride
+	e1 = binary.LittleEndian.AppendUint32(e1, 1)
+	var sp24 [24]byte
+	binary.LittleEndian.PutUint64(sp24[0:8], 0x453DE44DE3)
+	binary.LittleEndian.PutUint32(sp24[16:20], 99) // instance id
+	e1 = append(e1, sp24[:]...)
+	// Bit 4: 1 pos update (24 B)
+	e1 = binary.LittleEndian.AppendUint32(e1, 1)
+	e1 = binary.LittleEndian.AppendUint32(e1, 99)
+	e1 = binary.LittleEndian.AppendUint32(e1, VFXWorldPosHash)
+	e1 = binary.LittleEndian.AppendUint32(e1, 0x3F800000) // 1.0
+	e1 = binary.LittleEndian.AppendUint32(e1, 0x40000000) // 2.0
+	e1 = binary.LittleEndian.AppendUint32(e1, 0x40400000) // 3.0
+	e1 = binary.LittleEndian.AppendUint32(e1, 0x3F800000)
+	// Bit 7: 1 kind-2 record (6 B)
+	e1 = binary.LittleEndian.AppendUint32(e1, 1)
+	e1 = append(e1, 2, 0, 0, 0, 0, 4)
+
+	// Entry 2: 1-byte mask with bit 1 (end instance 99) + trailing garbage -> must be rejected.
+	var eBad []byte
+	eBad = append(eBad, 0x02)
+	eBad = binary.LittleEndian.AppendUint32(eBad, 1)
+	var end7 [7]byte
+	binary.LittleEndian.PutUint32(end7[0:4], 99)
+	eBad = append(eBad, end7[:]...)
+	eBad = append(eBad, 0xFF) // trailing byte
+
+	// Entry 3: valid end of instance 99.
+	eEnd := append([]byte(nil), eBad[:len(eBad)-1]...)
+
+	// Pack into a framed File with one FXChannel section.
+	var b []byte
+	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = binary.LittleEndian.AppendUint32(b, 100)
+	b = binary.LittleEndian.AppendUint32(b, 1)
+	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = binary.LittleEndian.AppendUint32(b, FXChannel)
+	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = append(b, 0)
+	b = binary.LittleEndian.AppendUint32(b, 3)
+	b = binary.LittleEndian.AppendUint32(b, 0)
+	for i, pay := range [][]byte{e1, eBad, eEnd} {
+		b = binary.LittleEndian.AppendUint32(b, uint32(10+i*10))
+		b = binary.LittleEndian.AppendUint32(b, uint32(len(pay)))
+		b = binary.LittleEndian.AppendUint32(b, 0)
+		b = append(b, pay...)
+	}
+	f, ok := Frame(b)
+	if !ok {
+		t.Fatal("Frame failed")
+	}
+	fx, unreadable := Effects(b, f)
+	if unreadable != 1 {
+		t.Fatalf("unreadable = %d, want 1", unreadable)
+	}
+	if len(fx) != 1 || fx[0].AssetID != 0x453DE44DE3 || !fx[0].HasPos || fx[0].Pos != ([3]float32{1, 2, 3}) || fx[0].Tick != 10 || fx[0].EndTick != 30 {
+		t.Fatalf("Effects = %+v", fx)
+	}
+}
+
+func TestInventoriesEmitsInterruptedReload(t *testing.T) {
+	ops := []Op{
+		{Tick: -1, Code: OpRefObj, Obj: 0x10, Hash: PropPlayerLoadoutVM, Ref2: 0x20},
+		{Tick: -1, Code: OpRefObj, Obj: 0x20, Hash: PropPrimaryWeaponVM, Ref2: 0x30},
+		{Tick: -1, Code: OpRefObj, Obj: 0x30, Hash: PropWeaponAmmoVM, Ref2: 0x40},
+		// Completed reload 100..150
+		{Tick: 100, Code: OpSetObj, Obj: 0x30, Hash: PropIsReloading, Val: []byte{1}},
+		{Tick: 150, Code: OpSetObj, Obj: 0x30, Hash: PropIsReloading, Val: []byte{0}},
+		// Interrupted reload started at 250 (no falling edge before death/round-end)
+		{Tick: 250, Code: OpSetObj, Obj: 0x30, Hash: PropIsReloading, Val: []byte{1}},
+	}
+	inv := Inventories(ops)
+	rels := inv[0x10].Reloads
+	if len(rels) != 2 {
+		t.Fatalf("got %d reloads, want 2: %+v", len(rels), rels)
+	}
+	if rels[0] != (Reload{"primary_weapon", 100, 150}) || rels[1] != (Reload{"primary_weapon", 250, -1}) {
+		t.Fatalf("reloads = %+v", rels)
+	}
+}

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/csv"
+	"encoding/json"
+	"fmt"
 	"hash/crc32"
 	"math"
 	"os"
@@ -21,6 +23,159 @@ func TestClassNamesCRC32(t *testing.T) {
 	for h, name := range classNames {
 		if got := crc32.ChecksumIEEE([]byte(name)); got != h {
 			t.Fatalf("classNames CRC-32 mismatch for %q: got 0x%08X, want 0x%08X", name, got, h)
+		}
+	}
+}
+
+func TestHUDHashesAlignedWithFormatCatalog(t *testing.T) {
+	for _, entry := range format.HUDPropertyCatalog {
+		kh, ok := knownHashes[entry.Hash]
+		if !ok {
+			t.Errorf("format.HUDPropertyCatalog hash 0x%08X (%q) missing from cmd/coverage knownHashes", entry.Hash, entry.Name)
+			continue
+		}
+		base, _, _ := strings.Cut(kh.Name, " (")
+		if base != entry.Name {
+			t.Errorf("HUD hash 0x%08X name conflict: format=%q vs coverage=%q (full %q)", entry.Hash, entry.Name, base, kh.Name)
+		}
+	}
+	// Also verify every literal CRC-32 name in knownHashes appears in format.HUDPropertyCatalog with the same name.
+	catByHash := make(map[uint32]format.HUDPropertyEntry, len(format.HUDPropertyCatalog))
+	for _, e := range format.HUDPropertyCatalog {
+		catByHash[e.Hash] = e
+	}
+	for h, kh := range knownHashes {
+		base, _, _ := strings.Cut(kh.Name, " (")
+		if crc32.ChecksumIEEE([]byte(base)) == h {
+			e, ok := catByHash[h]
+			if !ok {
+				t.Errorf("literal CRC-32 hash 0x%08X (%q) in knownHashes missing from format.HUDPropertyCatalog", h, base)
+			} else if !e.LiteralCRC32 || e.Name != base {
+				t.Errorf("hash 0x%08X conflict: coverage literal %q vs format %+v", h, base, e)
+			}
+		}
+	}
+}
+
+func TestTimelineSuicide41BAndY11S2Grammars(t *testing.T) {
+	// 1. Round-trip Y11S3/Y11S4 TimelineSuicide (0x03, 41 bytes) through rectest + format + coverage.
+	seat := format.TimelineSeat{PlayerID: 901, ImageID: 801, Side: 3}
+	suicideEvs := []format.TimelineEventY11S3{
+		{Kind: 3, Tick: 420, WeaponID: 133651070436, SourceID: 0xF0000011, Target: seat},
+	}
+	tlSuicide, err := rectest.EncodeTimelineY11S3(suicideEvs)
+	if err != nil {
+		t.Fatalf("EncodeTimelineY11S3: %v", err)
+	}
+	if len(tlSuicide) != 4+41 {
+		t.Fatalf("encoded suicide payload len = %d, want 45", len(tlSuicide))
+	}
+	dec, err := format.DecodeTimelineY11S3(tlSuicide)
+	if err != nil || len(dec) != 1 || dec[0].Kind != 3 || dec[0].Target != seat {
+		t.Fatalf("DecodeTimelineY11S3 = (%+v, %v)", dec, err)
+	}
+	c := &cur{b: tlSuicide, p: 0, e: len(tlSuicide), o: &out{}}
+	newScanner(tlSuicide).gSmall(sec832D, c)
+	if c.bad || c.p != c.e {
+		t.Fatalf("coverage sec832D failed on 41-byte TimelineSuicide: bad=%v p=%d e=%d", c.bad, c.p, c.e)
+	}
+
+	// 2. Round-trip Y11S2 5-list TimelineChannel payload through format + coverage.
+	var y2 bytes.Buffer
+	var tmp [8]byte
+	wU32 := func(v uint32) { binary.LittleEndian.PutUint32(tmp[:4], v); y2.Write(tmp[:4]) }
+	wU64 := func(v uint64) { binary.LittleEndian.PutUint64(tmp[:8], v); y2.Write(tmp[:8]) }
+	wSeat := func(pid uint64) { wU64(pid); wU64(0); wU32(3) }
+	wU32(1) // 1 kill
+	wU32(500)
+	wU32(1)
+	wSeat(101)
+	wSeat(202)
+	wU64(1366019316)
+	wU64(1)
+	y2.WriteByte(1)
+	wU32(1) // 1 down
+	wU32(450)
+	wSeat(101)
+	wSeat(202)
+	wU64(1)
+	wU32(1) // 1 revive
+	wU32(470)
+	wSeat(203)
+	wSeat(202)
+	wU64(2)
+	wU32(1) // 1 phase
+	wU32(100)
+	wU32(3)
+	wU32(0) // 0 defusers (5th subtable, H-414)
+
+	if _, err := format.DecodeTimelineY11S2(y2.Bytes()); err != nil {
+		t.Fatalf("DecodeTimelineY11S2: %v", err)
+	}
+	c2 := &cur{b: y2.Bytes(), p: 0, e: y2.Len(), o: &out{}}
+	newScanner(y2.Bytes()).gSmall(sec832D, c2)
+	if c2.bad || c2.p != c2.e {
+		t.Fatalf("coverage sec832D failed on Y11S2 timeline: bad=%v p=%d e=%d", c2.bad, c2.p, c2.e)
+	}
+}
+
+func TestPlayerBlockY11S4AllH447OffsetsCovered(t *testing.T) {
+	// Build a P-packet (S=0x04) carrying a 726-byte Y11S4 player block (0x1DA01F18).
+	var pkt bytes.Buffer
+	var tmp [4]byte
+	pkt.WriteByte(0x04) // S&4
+	binary.LittleEndian.PutUint16(tmp[:2], 726)
+	pkt.Write(tmp[:2])
+	binary.LittleEndian.PutUint32(tmp[:4], playerBlockHashY11S4)
+	pkt.Write(tmp[:4])
+	bodyStart := pkt.Len()
+	blk := make([]byte, 722)
+	binary.LittleEndian.PutUint32(blk[0:], 698)
+	binary.LittleEndian.PutUint32(blk[4+698:], 16)
+	pkt.Write(blk)
+
+	o := &out{}
+	c := &cur{b: pkt.Bytes(), p: 0, e: pkt.Len(), o: o}
+	gPacket(c)
+	if c.bad || c.p != c.e {
+		t.Fatalf("gPacket failed on Y11S4 block: bad=%v p=%d e=%d", c.bad, c.p, c.e)
+	}
+	lv := make([]level, pkt.Len())
+	for _, sp := range o.spans {
+		for i := sp.a; i < sp.z; i++ {
+			if lv[i] < sp.l {
+				lv[i] = sp.l
+			}
+		}
+	}
+	// All 16 offsets decoded in format/player_actions_y11s4.go (H-447) + ADSBlend (0x1D0).
+	checks := []struct {
+		off int
+		sz  int
+	}{
+		{36, 4},  // RappelState
+		{52, 4},  // MoveDir
+		{64, 4},  // PickupID
+		{68, 4},  // ItemID
+		{72, 4},  // ItemCategory
+		{84, 4},  // ItemPhase
+		{96, 4},  // Locomotion
+		{100, 4}, // ObservationPhase
+		{112, 4}, // Hands
+		{140, 4}, // SwapPhase
+		{176, 4}, // RappelPhase
+		{428, 4}, // WeaponClass
+		{464, 4}, // ADSBlend (0x1D0)
+		{564, 1}, // HasRappelled (low byte)
+		{608, 4}, // ShotPhase
+		{612, 4}, // FireMode
+		{652, 4}, // ReloadPhase
+	}
+	for _, ch := range checks {
+		for k := 0; k < ch.sz; k++ {
+			if lv[bodyStart+ch.off+k] < levelProbable {
+				t.Errorf("Y11S4 offset +%d (0x%03X)+%d not marked probable (got %v)", ch.off, ch.off, k, lv[bodyStart+ch.off+k])
+			}
 		}
 	}
 }
@@ -476,5 +631,130 @@ func TestRulesMatchesHashesCSV(t *testing.T) {
 		if st := csvStatus[h]; st != wantStr(kh.Confidence) {
 			t.Errorf("knownHashes 0x%08X (%s): rules.go=%s vs hashes.csv=%s", h, kh.Name, wantStr(kh.Confidence), st)
 		}
+	}
+}
+
+func makeMinimalRecBytes(t *testing.T, phase uint16, extraDuration uint32) []byte {
+	t.Helper()
+	worldPay := rectest.EncodeWorldChannel(format.WorldFrame{
+		HasDuration: true, DurationMs: extraDuration, HasRoundIndex: true, RoundIndex: 0, HasPhaseMask: true, PhaseMask: phase,
+	})
+	c := &rec.Container{
+		Version:    8,
+		Label:      "UNKNOWN",
+		FirstFrame: 0,
+		LastFrame:  2,
+		Header:     rec.Header{Pairs: []rec.Pair{{Key: "version", Value: "Y11S1_Alpha03"}}},
+		FrameTimes: []rec.FrameTime{{Frame: 0, Seconds: 0}, {Frame: 1, Seconds: 0.016}, {Frame: 2, Seconds: 0.033}},
+		RegistryRows: []rec.RegistryRow{
+			{Key: 1, Kind: sec1C78, FirstFrame: 0, LastFrame: 2, BackingID: 1, Payload: worldPay},
+		},
+		Blocks: []rec.Block{{
+			BlockKey: 0, BackingID: 0, FirstFrame: 0, LastFrame: 2,
+			Streams: []rec.Stream{
+				{Kind: sec1C78, Key: 1, Records: []rec.Record{{Frame: 0}, {Frame: 1, Data: worldPay}, {Frame: 2}}},
+			},
+		}},
+	}
+	raw, err := rectest.EncodeV8(c, false)
+	if err != nil {
+		t.Fatalf("EncodeV8: %v", err)
+	}
+	return raw
+}
+
+func TestCoverageParallelDeterminismAndDiffEngine(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 6; i++ {
+		raw := makeMinimalRecBytes(t, format.PhaseAction, uint32(180000+i*1000))
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("round-%02d.rec", i+1)), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	json1 := filepath.Join(t.TempDir(), "rep1.json")
+	json4 := filepath.Join(t.TempDir(), "rep4.json")
+	var so1, se1, so4, se4 bytes.Buffer
+	if code := run([]string{"-jobs", "1", "-json", json1, dir}, &so1, &se1); code != 0 {
+		t.Fatalf("jobs=1 exit=%d stderr=%s", code, se1.String())
+	}
+	if code := run([]string{"-jobs", "4", "-json", json4, dir}, &so4, &se4); code != 0 {
+		t.Fatalf("jobs=4 exit=%d stderr=%s", code, se4.String())
+	}
+	b1, err := os.ReadFile(json1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b4, err := os.ReadFile(json4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(b1, b4) {
+		t.Fatalf("-jobs 1 and -jobs 4 JSON reports differ")
+	}
+	if so1.String() != so4.String() {
+		t.Fatalf("-jobs 1 and -jobs 4 stdout reports differ")
+	}
+
+	// Diff against self with -fail-on-regress must succeed (exit 0) both in live dir mode and JSON-vs-JSON mode.
+	var sd, sde bytes.Buffer
+	if code := run([]string{"-diff", json1, "-fail-on-regress", dir}, &sd, &sde); code != 0 {
+		t.Fatalf("self diff failed: exit=%d stdout=%s stderr=%s", code, sd.String(), sde.String())
+	}
+	if !strings.Contains(sd.String(), "No coverage regressions detected") {
+		t.Fatalf("expected no regressions message, got:\n%s", sd.String())
+	}
+
+	// Create a regressed JSON report (decoded dropped, unknown increased) and verify -fail-on-regress exits non-zero.
+	repReg, err := loadReport(json1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repReg.Levels[3] -= 10
+	repReg.Levels[0] += 10
+	regPath := filepath.Join(t.TempDir(), "regressed.json")
+	rb, err := json.MarshalIndent(repReg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(regPath, rb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sd.Reset()
+	sde.Reset()
+	if code := run([]string{"-diff", json1, "-fail-on-regress", regPath}, &sd, &sde); code == 0 {
+		t.Fatalf("expected non-zero exit on regression, got 0\nstdout:\n%s", sd.String())
+	}
+	if !strings.Contains(sd.String(), "REGRESSION:") {
+		t.Fatalf("expected REGRESSION marker in diff output:\n%s", sd.String())
+	}
+
+	// Verify improvement passes -fail-on-regress with exit 0.
+	repImp, err := loadReport(json1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repImp.Levels[3] += 10
+	repImp.Levels[1] -= 10
+	impPath := filepath.Join(t.TempDir(), "improved.json")
+	ib, _ := json.MarshalIndent(repImp, "", "  ")
+	if err := os.WriteFile(impPath, ib, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sd.Reset()
+	sde.Reset()
+	if code := run([]string{"-diff", json1, "-fail-on-regress", impPath}, &sd, &sde); code != 0 {
+		t.Fatalf("expected exit 0 on improvement, got %d\n%s", code, sd.String())
+	}
+
+	// Verify printReport handles empty/zero totals with zero NaN%.
+	var emptyOut bytes.Buffer
+	printReport(&emptyOut, &report{
+		ByRegion:    map[string]levelCounts{"empty": {}},
+		Grammars:    map[string]*grammarStat{"empty": {}},
+		RecordTypes: []recordStat{{Key: "zero", Count: 0}},
+	}, 10)
+	if strings.Contains(emptyOut.String(), "NaN") {
+		t.Fatalf("printReport emitted NaN on empty report:\n%s", emptyOut.String())
 	}
 }

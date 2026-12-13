@@ -231,9 +231,18 @@ func decompressFrames(b []byte) ([]byte, error) {
 			return nil, err
 		}
 		out = append(out, part...)
-		// Same advance as r6-dissect: past the magic, then past what the
-		// decoder consumed.
-		off = start + len(zstdMagic) + cr.n
+		// cr reads from b[start:], so cr.n already includes the 4-byte zstdMagic.
+		// When ErrMagicMismatch fires after decoding a frame, the decoder has
+		// already read up to 4 trailing bytes checking for a concatenated frame,
+		// so back up by len(zstdMagic) to avoid skipping a nearby next frame.
+		advance := cr.n
+		if errors.Is(err, zstd.ErrMagicMismatch) && advance > len(zstdMagic) {
+			advance -= len(zstdMagic)
+		}
+		if advance < len(zstdMagic) {
+			advance = len(zstdMagic)
+		}
+		off = start + advance
 		if off >= len(b) {
 			return out, nil
 		}
